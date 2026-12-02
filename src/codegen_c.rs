@@ -81,8 +81,15 @@ static SSList *ss_list_new_cap(size_t cap) {
     return l;
 }
 static inline SSVal ss_list_val(SSList *l) { SSVal v; v.tag = SS_LIST; v.as.list = l; return v; }
+static inline void ss_list_grow(SSList *l) {
+    size_t next_cap = l->cap < 16 ? 16 : (l->cap + (l->cap >> 1));
+    SSVal *next_items = (SSVal *)realloc(l->items, next_cap * sizeof(SSVal));
+    if (!next_items) ss_throw("Out of memory growing list");
+    l->items = next_items;
+    l->cap = next_cap;
+}
 static inline void ss_list_push(SSList *l, SSVal val) {
-    if (l->len >= l->cap) { l->cap *= 2; l->items = (SSVal *)realloc(l->items, l->cap * sizeof(SSVal)); }
+    if (__builtin_expect(l->len >= l->cap, 0)) { ss_list_grow(l); }
     l->items[l->len++] = val;
 }
 
@@ -233,9 +240,10 @@ static inline SSVal ss_neg(SSVal a) {
 
 static inline SSVal ss_index(SSVal obj, SSVal idx) {
     if (__builtin_expect(obj.tag == SS_LIST && idx.tag == SS_INT, 1)) {
-        int64_t i = idx.as.i;
-        if (i < 0 || (size_t)i >= obj.as.list->len) ss_throw("List index out of bounds");
-        return obj.as.list->items[i];
+        SSList *l = obj.as.list;
+        uint64_t u = (uint64_t)idx.as.i;
+        if (__builtin_expect(u >= (uint64_t)l->len, 0)) ss_throw("List index out of bounds");
+        return l->items[u];
     }
     if (obj.tag == SS_DIC) {
         char *k = ss_to_cstr(idx); SSVal r = ss_dic_get(obj.as.dic, k); free(k); return r;
@@ -251,9 +259,10 @@ static inline SSVal ss_index(SSVal obj, SSVal idx) {
 
 static inline void ss_set_index(SSVal obj, SSVal idx, SSVal val) {
     if (__builtin_expect(obj.tag == SS_LIST && idx.tag == SS_INT, 1)) {
-        int64_t i = idx.as.i;
-        if (i < 0 || (size_t)i >= obj.as.list->len) ss_throw("List index out of bounds");
-        obj.as.list->items[i] = val;
+        SSList *l = obj.as.list;
+        uint64_t u = (uint64_t)idx.as.i;
+        if (__builtin_expect(u >= (uint64_t)l->len, 0)) ss_throw("List index out of bounds");
+        l->items[u] = val;
         return;
     }
     if (obj.tag == SS_DIC) {
@@ -367,6 +376,8 @@ pub fn build_native_executable(src_path: &Path, out_path: &Path) -> Result<(), S
     let status = Command::new(&cc)
         .args([
             "-O3",
+            "-march=native",
+            "-ffast-math",
             "-std=c11",
             "-Wno-unused-function",
             "-Wno-unused-variable",
