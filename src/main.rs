@@ -1,16 +1,29 @@
 use spadescript::bytecode::CompiledModule;
 use spadescript::codegen_c::{build_native_executable, compile_to_c};
+use spadescript::span::SpadeError;
 use spadescript::vm::{StdHostIo, Vm};
 use spadescript::{compile_source, tokenize_source};
 use std::env;
 use std::fs;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
-use std::process;
+use std::process::{self, Command};
+
+fn color_banners() -> (&'static str, &'static str, &'static str) {
+    if std::env::var("NO_COLOR").is_ok() { return ("", "", ""); }
+    if std::env::var("CLICOLOR_FORCE").as_deref() == Ok("1") || std::io::stdout().is_terminal() {
+        ("\x1b[1;32m", "\x1b[1;36m", "\x1b[0m")
+    } else {
+        ("", "", "")
+    }
+}
 
 fn print_usage() {
+    let (green, _, reset) = color_banners();
     eprintln!(
-        "SpadeScript Compiler & VM\nUsage:\n\
-         \tspadescript run <file.ss|file.ssbc>\n\
+        "{green}SpadeScript Toolchain & Compiler{reset}\n\
+         Usage:\n\
+         \tspadescript run <file.ss|file.ssbc> [--vm]\n\
          \tspadescript compile <file.ss> [-o <out.ssbc>]\n\
          \tspadescript build <file.ss> [-o <out_exe>]\n\
          \tspadescript emit-c <file.ss> [-o <out.c>]\n\
@@ -37,50 +50,86 @@ fn json_esc(s: &str) -> String {
     o
 }
 
-fn main() {
-    let args: Vec<String> = env::args().collect();
-    if args.len() >= 3 && (args[1] == "-e" || args[1] == "--eval") {
-        let code = args[2..].join(" ");
-        let mut host = StdHostIo;
-        if let Err(err) = compile_source(&code).and_then(|m| Vm::new(m, &mut host, None).run()) {
-            eprintln!("{err}");
-            process::exit(1);
-        }
-        return;
+fn fnv1a_64(data: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in data { h ^= b as u64; h = h.wrapping_mul(0x100000001b3); }
+    h
+}
+
+fn try_auto_native_run(input_path: &Path) -> Option<i32> {
+    if input_path.extension().and_then(|e| e.to_str()) == Some("ssbc") { return None; }
+    let src = fs::read_to_string(input_path).ok()?;
+    if src.contains("lock ") || src.contains("file[") { return None; }
+    let abs = fs::canonicalize(input_path).unwrap_or_else(|_| input_path.to_path_buf());
+    let key = format!("{:016x}_{:016x}", fnv1a_64(src.as_bytes()), fnv1a_64(abs.to_string_lossy().as_bytes()));
+    let cache_dir = env::temp_dir().join("spadescript_cache");
+    let _ = fs::create_dir_all(&cache_dir);
+    let bin = cache_dir.join(if cfg!(windows) { format!("ss_{key}.exe") } else { format!("ss_{key}") });
+    if !bin.is_file() {
+        if compile_source(&src).is_err() { return None; }
+        if build_native_executable(input_path, &bin).is_err() { return None; }
     }
-    if args.len() < 3 { print_usage(); process::exit(1); }
+    Command::new(&bin).status().ok().map(|s| s.code().unwrap_or(1))
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = env::args().collect();
+    if args.len() < 3 {
+        print_usage();
+        process::exit(1);
+    }
+
     let cmd = args[1].as_str();
     let input_path = PathBuf::from(&args[2]);
     let json_flag = args.iter().any(|a| a == "--json");
+    let force_vm = args.iter().any(|a| a == "--vm") || env::var("SPADE_VM").as_deref() == Ok("1");
+    let (green, cyan, reset) = color_banners();
 
-    let result = match cmd {
+    let result: Result<(), SpadeError> = match cmd {
         "tokens" => {
-            let src = fs::read_to_string(&input_path).unwrap_or_else(|e| { eprintln!("Read error: {e}"); process::exit(1); });
+            let src = fs::read_to_string(&input_path).map_err(|e| {
+                SpadeError::compile(format!("Failed to read '{}': {e}", input_path.display()), None)
+            })?;
             tokenize_source(&src).map(|tokens| {
                 if json_flag {
                     print!("[");
                     for (i, t) in tokens.iter().enumerate() {
                         if i > 0 { print!(","); }
                         let kstr = format!("{:?}", t.kind);
-                        print!("{{\"line\":{},\"col\":{},\"offset\":{},\"len\":{},\"kind\":{}}}", t.span.line, t.span.col, t.span.offset, t.span.len, json_esc(&kstr));
+                        print!(
+                            "{{\"line\":{},\"col\":{},\"offset\":{},\"len\":{},\"kind\":{}}}",
+                            t.span.line, t.span.col, t.span.offset, t.span.len, json_esc(&kstr)
+                        );
                     }
                     println!("]");
                 } else {
-                    for t in tokens { println!("{:>4}:{:<3} {:?}", t.span.line, t.span.col, t.kind); }
+                    for t in tokens {
+                        println!("{:>4}:{:<3} {:?}", t.span.line, t.span.col, t.kind);
+                    }
                 }
             })
         }
         "check" => {
-            let src = fs::read_to_string(&input_path).unwrap_or_else(|e| { eprintln!("Read error: {e}"); process::exit(1); });
+            let src = fs::read_to_string(&input_path).map_err(|e| {
+                SpadeError::compile(format!("Failed to read '{}': {e}", input_path.display()), None)
+            })?;
             match compile_source(&src) {
                 Ok(_) => {
-                    if json_flag { println!("{{\"ok\":true}}"); } else { println!("OK"); }
+                    if json_flag {
+                        println!("{{\"ok\":true}}");
+                    } else {
+                        eprintln!("{green}    Checking{reset} {}", input_path.display());
+                        eprintln!("{green}    Finished{reset} syntax and type check OK");
+                    }
                     Ok(())
                 }
                 Err(err) => {
                     if json_flag {
                         let (l, c) = err.span.map(|s| (s.line, s.col)).unwrap_or((1, 1));
-                        println!("{{\"ok\":false,\"kind\":{},\"line\":{},\"col\":{},\"message\":{}}}", json_esc(&err.kind.to_string()), l, c, json_esc(&err.message));
+                        println!(
+                            "{{\"ok\":false,\"kind\":{},\"line\":{},\"col\":{},\"message\":{}}}",
+                            json_esc(&err.kind.to_string()), l, c, json_esc(&err.message)
+                        );
                         process::exit(1);
                     }
                     Err(err)
@@ -88,19 +137,33 @@ fn main() {
             }
         }
         "compile" => {
-            let src = fs::read_to_string(&input_path).unwrap_or_else(|e| { eprintln!("Read error: {e}"); process::exit(1); });
-            let out = if args.len() >= 5 && args[3] == "-o" { PathBuf::from(&args[4]) } else { input_path.with_extension("ssbc") };
+            let src = fs::read_to_string(&input_path).map_err(|e| {
+                SpadeError::compile(format!("Failed to read '{}': {e}", input_path.display()), None)
+            })?;
+            let out = if args.len() >= 5 && args[3] == "-o" {
+                PathBuf::from(&args[4])
+            } else {
+                input_path.with_extension("ssbc")
+            };
+            eprintln!("{green}   Compiling{reset} {} (bytecode)", input_path.display());
             compile_source(&src).and_then(|m| {
-                fs::write(&out, m.to_bytes()).map_err(|e| spadescript::span::SpadeError::compile(format!("Write error: {e}"), None))?;
-                println!("Compiled -> {}", out.display()); Ok(())
+                fs::write(&out, m.to_bytes()).map_err(|e| {
+                    SpadeError::compile(format!("Failed to write '{}': {e}", out.display()), None)
+                })?;
+                eprintln!("{green}    Finished{reset} output -> {cyan}{}{reset}", out.display());
+                Ok(())
             })
         }
         "emit-c" => {
-            let src = fs::read_to_string(&input_path).unwrap_or_else(|e| { eprintln!("Read error: {e}"); process::exit(1); });
+            let src = fs::read_to_string(&input_path).map_err(|e| {
+                SpadeError::compile(format!("Failed to read '{}': {e}", input_path.display()), None)
+            })?;
             compile_to_c(&src, input_path.parent()).and_then(|c| {
                 if args.len() >= 5 && args[3] == "-o" {
-                    fs::write(&args[4], c).map_err(|e| spadescript::span::SpadeError::compile(format!("Write error: {e}"), None))?;
-                    println!("Emitted C -> {}", args[4]);
+                    fs::write(&args[4], c).map_err(|e| {
+                        SpadeError::compile(format!("Failed to write '{}': {e}", args[4]), None)
+                    })?;
+                    eprintln!("{green}    Emitted{reset} C source -> {cyan}{}{reset}", args[4]);
                 } else {
                     print!("{c}");
                 }
@@ -115,24 +178,44 @@ fn main() {
             } else {
                 input_path.with_extension("")
             };
-            build_native_executable(&input_path, &out).map(|_| println!("Built native executable -> {}", out.display()))
+            eprintln!("{green}   Compiling{reset} {} (native AOT)", input_path.display());
+            build_native_executable(&input_path, &out).map(|_| {
+                eprintln!("{green}    Finished{reset} release executable -> {cyan}{}{reset}", out.display());
+            })
         }
         "disasm" => load_module(&input_path).map(|m| print!("{}", m.disassemble())),
-        "run" => load_module(&input_path).and_then(|m| {
-            let mut host = StdHostIo;
-            Vm::new(m, &mut host, input_path.parent().map(|p| p.to_path_buf())).run()
-        }),
-        _ => { print_usage(); process::exit(1); }
+        "run" => {
+            if !force_vm && let Some(code) = try_auto_native_run(&input_path) {
+                process::exit(code);
+            }
+            load_module(&input_path).and_then(|m| {
+                let mut host = StdHostIo;
+                Vm::new(m, &mut host, input_path.parent().map(|p| p.to_path_buf())).run()
+            })
+        }
+        _ => {
+            print_usage();
+            process::exit(1);
+        }
     };
-    if let Err(err) = result { eprintln!("{err}"); process::exit(1); }
+
+    if let Err(err) = result {
+        eprint!("{}", err.render_rustc_style(Some(&input_path)));
+        process::exit(1);
+    }
+    Ok(())
 }
 
-fn load_module(path: &Path) -> Result<CompiledModule, spadescript::span::SpadeError> {
+fn load_module(path: &Path) -> Result<CompiledModule, SpadeError> {
     if path.extension().and_then(|e| e.to_str()) == Some("ssbc") {
-        let bytes = fs::read(path).map_err(|e| spadescript::span::SpadeError::compile(format!("Read error: {e}"), None))?;
+        let bytes = fs::read(path).map_err(|e| {
+            SpadeError::compile(format!("Failed to read '{}': {e}", path.display()), None)
+        })?;
         CompiledModule::from_bytes(&bytes)
     } else {
-        let src = fs::read_to_string(path).map_err(|e| spadescript::span::SpadeError::compile(format!("Read error: {e}"), None))?;
+        let src = fs::read_to_string(path).map_err(|e| {
+            SpadeError::compile(format!("Failed to read '{}': {e}", path.display()), None)
+        })?;
         compile_source(&src)
     }
 }

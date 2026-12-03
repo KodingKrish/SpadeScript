@@ -1,5 +1,5 @@
 use crate::ast::{ParamSpec, ValueType, Visibility};
-use crate::bytecode::{Chunk, CompiledModule, Constant, OpCode};
+use crate::bytecode::{Chunk, CmpKind, CompiledModule, Constant, OpCode};
 use crate::compiler::Compiler;
 use crate::lexer::Lexer;
 use crate::parser::Parser;
@@ -517,6 +517,97 @@ impl<'a, H: HostIo> Vm<'a, H> {
                                         if self.frames.len() != frame_idx + 1 { return Ok(()); }
                                     }
                                 }
+                            }
+                        }
+                        OpCode::GetLocalListOffset(arr_slot, idx_slot, delta) => {
+                            if *arr_slot >= llen || *idx_slot >= llen { return Err(SpadeError::runtime("Local slot OOB")); }
+                            let fallback = {
+                                let a = &self.local_stack[lbase + *arr_slot].value;
+                                let b = &self.local_stack[lbase + *idx_slot].value;
+                                if let (Value::List(list), Value::Int(base_idx)) = (a, b) {
+                                    let idx = base_idx.checked_add(*delta).ok_or_else(|| SpadeError::runtime("Integer overflow"))?;
+                                    let l = list.borrow();
+                                    if idx < 0 || (idx as usize) >= l.len() {
+                                        return Err(SpadeError::runtime(format!("List index {idx} out of bounds")));
+                                    }
+                                    self.stack.push(l[idx as usize].clone());
+                                    None
+                                } else {
+                                    Some((a.clone(), b.clone()))
+                                }
+                            };
+                            if let Some((callee, bval)) = fallback {
+                                self.binary_add_vals(bval, Value::Int(*delta))?;
+                                let arg0 = self.pop_val()?;
+                                self.frames[frame_idx].ip = ip;
+                                match callee {
+                                    Value::Function(fn_idx) => { self.invoke_fn_slice(fn_idx, &[arg0])?; return Ok(()); }
+                                    other => {
+                                        self.invoke_value(other, vec![arg0], Vec::new())?;
+                                        if self.frames.len() != frame_idx + 1 { return Ok(()); }
+                                    }
+                                }
+                            }
+                        }
+                        OpCode::SetLocalListOffset(arr_slot, idx_slot, delta) => {
+                            if *arr_slot >= llen || *idx_slot >= llen { return Err(SpadeError::runtime("Local slot OOB")); }
+                            let val = self.pop_val()?;
+                            let a = &self.local_stack[lbase + *arr_slot].value;
+                            let b = &self.local_stack[lbase + *idx_slot].value;
+                            match (a, b) {
+                                (Value::List(list), Value::Int(base_idx)) => {
+                                    let idx = base_idx.checked_add(*delta).ok_or_else(|| SpadeError::runtime("Integer overflow"))?;
+                                    let mut l = list.borrow_mut();
+                                    if idx < 0 || (idx as usize) >= l.len() {
+                                        return Err(SpadeError::runtime(format!("List index {idx} out of bounds")));
+                                    }
+                                    l[idx as usize] = val;
+                                }
+                                (Value::Dic(dic), key) => {
+                                    let dic_rc = Rc::clone(dic);
+                                    let kc = key.clone();
+                                    let ks = if *delta == 0 { kc.to_spade_string() } else {
+                                        self.binary_add_vals(kc, Value::Int(*delta))?;
+                                        self.pop_val()?.to_spade_string()
+                                    };
+                                    let mut d = dic_rc.borrow_mut();
+                                    if let Some((_, ex)) = d.iter_mut().find(|(k, _)| k == &ks) { *ex = val; } else { d.push((ks, val)); }
+                                }
+                                (other, _) => return Err(SpadeError::runtime(format!("Cannot index-assign into {}", other.type_name()))),
+                            }
+                        }
+                        OpCode::CmpLocalJumpFalse { a_slot, b_slot, cmp, target } => {
+                            if *a_slot >= llen || *b_slot >= llen { return Err(SpadeError::runtime("Local slot OOB")); }
+                            let a = &self.local_stack[lbase + *a_slot].value;
+                            let b = &self.local_stack[lbase + *b_slot].value;
+                            let cond = match (a, b) {
+                                (Value::Int(x), Value::Int(y)) => match cmp {
+                                    CmpKind::Lt => x < y, CmpKind::Gt => x > y,
+                                    CmpKind::Lte => x <= y, CmpKind::Gte => x >= y,
+                                    CmpKind::Eq => x == y, CmpKind::Neq => x != y,
+                                },
+                                (Value::Float(x), Value::Float(y)) => match cmp {
+                                    CmpKind::Lt => x < y, CmpKind::Gt => x > y,
+                                    CmpKind::Lte => x <= y, CmpKind::Gte => x >= y,
+                                    CmpKind::Eq => x == y, CmpKind::Neq => x != y,
+                                },
+                                (Value::Int(x), Value::Float(y)) => {
+                                    let xf = *x as f64;
+                                    match cmp { CmpKind::Lt => xf < *y, CmpKind::Gt => xf > *y, CmpKind::Lte => xf <= *y, CmpKind::Gte => xf >= *y, CmpKind::Eq => xf == *y, CmpKind::Neq => xf != *y }
+                                }
+                                (Value::Float(x), Value::Int(y)) => {
+                                    let yf = *y as f64;
+                                    match cmp { CmpKind::Lt => *x < yf, CmpKind::Gt => *x > yf, CmpKind::Lte => *x <= yf, CmpKind::Gte => *x >= yf, CmpKind::Eq => *x == yf, CmpKind::Neq => *x != yf }
+                                }
+                                _ => match cmp {
+                                    CmpKind::Eq => a.spade_eq(b),
+                                    CmpKind::Neq => !a.spade_eq(b),
+                                    _ => return Err(SpadeError::runtime(format!("Cannot compare {} and {}", a.type_name(), b.type_name()))),
+                                },
+                            };
+                            if !cond {
+                                if *target > code_len { return Err(SpadeError::runtime("Jump target OOB")); }
+                                ip = *target;
                             }
                         }
                         OpCode::SetIndex => {
@@ -1388,6 +1479,15 @@ impl<'a, H: HostIo> Vm<'a, H> {
         let raw = PathBuf::from(module_name);
         candidates.push(raw.with_extension("ss"));
         candidates.push(raw);
+        if let Ok(exe) = std::env::current_exe() && let Some(exe_dir) = exe.parent() {
+            let lib_dir = exe_dir.join("libraries");
+            let p = lib_dir.join(module_name);
+            candidates.push(p.with_extension("ss"));
+            candidates.push(p);
+            let dotted = lib_dir.join(module_name.replace(".", "/"));
+            candidates.push(dotted.with_extension("ss"));
+            candidates.push(dotted);
+        }
         let Some(path) = candidates.into_iter().find(|p| p.is_file()) else {
             return Err(SpadeError::runtime(format!("Module '{module_name}' not found")));
         };

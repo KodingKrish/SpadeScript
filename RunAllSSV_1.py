@@ -53,6 +53,8 @@ def main() -> int:
         steps.append(("StressTestSSV_1 (25 cases + 1000 fuzz)", [sys.executable, str(ROOT / "StressTestSSV_1.py"), "--fuzz", "1000"], env))
     if (ROOT / "StressTestSSV_2.py").is_file():
         steps.append(("StressTestSSV_2 (Hardening & .ssbc fuzz)", [sys.executable, str(ROOT / "StressTestSSV_2.py"), "--report-all"], env))
+    if (ROOT / "StressTestWeirdSyntax_3.py").is_file():
+        steps.append(("StressTestWeirdSyntax_3 (WTF & chaos)", [sys.executable, str(ROOT / "StressTestWeirdSyntax_3.py")], env))
     if (ROOT / "BenchSortCompare.py").is_file():
         steps.append(("BenchSortCompare (N=400 multi-lang)", [sys.executable, str(ROOT / "BenchSortCompare.py"), "--n", "400"], env))
 

@@ -31,6 +31,25 @@ impl Compiler {
         Ok(CompiledModule { top_level: Arc::new(top_level), entry_func: self.entry_func, functions: self.functions, classes: self.classes, sets: self.sets, events: self.events })
     }
 
+    fn compile_cond_jump_false(&mut self, cond: &Expr, chunk: &mut Chunk, span: Span) -> Result<usize, SpadeError> {
+        if let Expr::Binary { left, op, right, .. } = cond
+            && let (Expr::Ident(an, _), Expr::Ident(bn, _)) = (left.as_ref(), right.as_ref())
+            && let (Some(a_slot), Some(b_slot)) = (self.lookup_local(an), self.lookup_local(bn))
+        {
+            let cmp = match op {
+                BinaryOp::Lt => Some(CmpKind::Lt), BinaryOp::Gt => Some(CmpKind::Gt),
+                BinaryOp::Lte => Some(CmpKind::Lte), BinaryOp::Gte => Some(CmpKind::Gte),
+                BinaryOp::Eq => Some(CmpKind::Eq), BinaryOp::Neq => Some(CmpKind::Neq),
+                _ => None,
+            };
+            if let Some(cmp) = cmp {
+                return Ok(chunk.emit(OpCode::CmpLocalJumpFalse { a_slot, b_slot, cmp, target: 0 }, span.line, span.col));
+            }
+        }
+        self.compile_expr(cond, chunk)?;
+        Ok(chunk.emit(OpCode::JumpIfFalse(0), span.line, span.col))
+    }
+
     fn lookup_local(&self, name: &str) -> Option<usize> {
         for map in self.local_scopes.iter().rev() { if let Some(&slot) = map.get(name) { return Some(slot); } }
         None
@@ -129,15 +148,42 @@ impl Compiler {
                     }
                 }
                 AssignTarget::Field { object, field } => { self.compile_expr(object, chunk)?; self.compile_expr(value, chunk)?; chunk.emit(OpCode::SetField(field.clone()), span.line, span.col); }
-                AssignTarget::Index { object, index } => { self.compile_expr(object, chunk)?; self.compile_expr(index, chunk)?; self.compile_expr(value, chunk)?; chunk.emit(OpCode::SetIndex, span.line, span.col); }
+                AssignTarget::Index { object, index } => {
+                    if let Expr::Ident(aname, _) = object {
+                        if let Some(aslot) = self.lookup_local(aname) {
+                            if let Expr::Ident(iname, _) = index
+                                && let Some(islot) = self.lookup_local(iname)
+                            {
+                                self.compile_expr(value, chunk)?;
+                                chunk.emit(OpCode::SetLocalListOffset(aslot, islot, 0), span.line, span.col);
+                                return Ok(());
+                            }
+                            if let Expr::Binary { left, op, right, .. } = index
+                                && let (Expr::Ident(iname, _), Expr::Int(d, _)) = (left.as_ref(), right.as_ref())
+                                && let Some(islot) = self.lookup_local(iname)
+                            {
+                                let delta = match op {
+                                    BinaryOp::Add => Some(*d),
+                                    BinaryOp::Sub if *d != i64::MIN => Some(-*d),
+                                    _ => None,
+                                };
+                                if let Some(delta) = delta {
+                                    self.compile_expr(value, chunk)?;
+                                    chunk.emit(OpCode::SetLocalListOffset(aslot, islot, delta), span.line, span.col);
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    }
+                    self.compile_expr(object, chunk)?; self.compile_expr(index, chunk)?; self.compile_expr(value, chunk)?; chunk.emit(OpCode::SetIndex, span.line, span.col);
+                }
             },
             Stmt::If { branches, else_branch, label, span } => {
                 let mut end_jumps = Vec::new();
                 for (i, (opt_cond, body)) in branches.iter().enumerate() {
                     let mut false_jump = None;
                     if let Some(cond) = opt_cond {
-                        self.compile_expr(cond, chunk)?;
-                        false_jump = Some(chunk.emit(OpCode::JumpIfFalse(0), span.line, span.col));
+                        false_jump = Some(self.compile_cond_jump_false(cond, chunk, *span)?);
                     }
                     let block_label = if i == 0 { label.clone() } else { None };
                     self.compile_block_stmts(body, block_label, chunk, *span)?;
@@ -150,8 +196,7 @@ impl Compiler {
             }
             Stmt::While { cond, body, label, span } => {
                 let loop_start = chunk.code.len();
-                self.compile_expr(cond, chunk)?;
-                let exit_jump = chunk.emit(OpCode::JumpIfFalse(0), span.line, span.col);
+                let exit_jump = self.compile_cond_jump_false(cond, chunk, *span)?;
                 self.loop_stack.push(LoopContext { break_jumps: Vec::new(), scope_depth: self.current_scope_depth });
                 self.compile_block_stmts(body, label.clone(), chunk, *span)?;
                 chunk.emit(OpCode::Jump(loop_start), span.line, span.col);
@@ -389,13 +434,27 @@ impl Compiler {
             }
             Expr::Member { object, field, .. } => { self.compile_expr(object, chunk)?; chunk.emit(OpCode::GetField(field.clone()), span.line, span.col); }
             Expr::BracketCall { callee, args, .. } => {
-                if args.len() == 1
-                    && let CallArg::Positional(e0) = &args[0]
-                    && let (Expr::Ident(aname, _), Expr::Ident(iname, _)) = (callee.as_ref(), e0)
-                    && let (Some(aslot), Some(islot)) = (self.lookup_local(aname), self.lookup_local(iname))
-                {
-                    chunk.emit(OpCode::GetLocalList(aslot, islot), span.line, span.col);
-                    return Ok(());
+                if args.len() == 1 && let CallArg::Positional(e0) = &args[0] && let Expr::Ident(aname, _) = callee.as_ref() {
+                    if let Some(aslot) = self.lookup_local(aname) {
+                        if let Expr::Ident(iname, _) = e0 && let Some(islot) = self.lookup_local(iname) {
+                            chunk.emit(OpCode::GetLocalList(aslot, islot), span.line, span.col);
+                            return Ok(());
+                        }
+                        if let Expr::Binary { left, op, right, .. } = e0
+                            && let (Expr::Ident(iname, _), Expr::Int(d, _)) = (left.as_ref(), right.as_ref())
+                            && let Some(islot) = self.lookup_local(iname)
+                        {
+                            let delta = match op {
+                                BinaryOp::Add => Some(*d),
+                                BinaryOp::Sub if *d != i64::MIN => Some(-*d),
+                                _ => None,
+                            };
+                            if let Some(delta) = delta {
+                                chunk.emit(OpCode::GetLocalListOffset(aslot, islot, delta), span.line, span.col);
+                                return Ok(());
+                            }
+                        }
+                    }
                 }
                 self.compile_expr(callee, chunk)?;
                 if args.is_empty() {

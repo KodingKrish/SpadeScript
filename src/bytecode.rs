@@ -14,6 +14,9 @@ pub enum Constant {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SourcePoint { pub ip: usize, pub line: usize, pub col: usize }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CmpKind { Lt, Gt, Lte, Gte, Eq, Neq }
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum OpCode {
     LoadConst(usize), MakeList(usize), MakeDic(usize), BuildFString(usize),
@@ -34,7 +37,11 @@ pub enum OpCode {
     GetLocalList(usize, usize),
     Cast(ValueType), FileOp(Vec<String>), Random, TimerRead, TimerCmd(String),
     KeyQuery(String), MouseQuery(String),
-    Jump(usize), JumpIfFalse(usize), JumpSource { site_id: usize, stop_at: Option<usize> },
+    Jump(usize), JumpIfFalse(usize),
+    CmpLocalJumpFalse { a_slot: usize, b_slot: usize, cmp: CmpKind, target: usize },
+    GetLocalListOffset(usize, usize, i64),
+    SetLocalListOffset(usize, usize, i64),
+    JumpSource { site_id: usize, stop_at: Option<usize> },
     PushTry { catch_ip: usize, err_var: String }, PopTry,
     Return(Option<ValueType>), Import(String), RunEvent(String), Pop, Halt,
 }
@@ -57,7 +64,7 @@ impl Chunk {
     }
     pub fn patch_jump(&mut self, ip: usize, target: usize) {
         match &mut self.code[ip] {
-            OpCode::Jump(t) | OpCode::JumpIfFalse(t) => *t = target,
+            OpCode::Jump(t) | OpCode::JumpIfFalse(t) | OpCode::CmpLocalJumpFalse { target: t, .. } => *t = target,
             OpCode::PushTry { catch_ip, .. } => *catch_ip = target,
             _ => {}
         }
@@ -310,6 +317,12 @@ fn write_op(op: &OpCode, buf: &mut Vec<u8>) {
         OpCode::Call0 => buf.push(52), OpCode::Call1 => buf.push(53), OpCode::Call2 => buf.push(54),
         OpCode::IncLocal(s, d) => { buf.push(55); write_u64(*s as u64, buf); write_i64(*d, buf); }
         OpCode::GetLocalList(a, i) => { buf.push(56); write_u64(*a as u64, buf); write_u64(*i as u64, buf); }
+        OpCode::GetLocalListOffset(a, i, d) => { buf.push(59); write_u64(*a as u64, buf); write_u64(*i as u64, buf); write_i64(*d, buf); }
+        OpCode::SetLocalListOffset(a, i, d) => { buf.push(60); write_u64(*a as u64, buf); write_u64(*i as u64, buf); write_i64(*d, buf); }
+        OpCode::CmpLocalJumpFalse { a_slot, b_slot, cmp, target } => {
+            buf.push(61); write_u64(*a_slot as u64, buf); write_u64(*b_slot as u64, buf);
+            buf.push(*cmp as u8); write_u64(*target as u64, buf);
+        }
     }
 }
 
@@ -410,6 +423,17 @@ fn read_op(r: &mut ByteReader<'_>) -> Result<OpCode, SpadeError> {
         52 => OpCode::Call0, 53 => OpCode::Call1, 54 => OpCode::Call2,
         55 => OpCode::IncLocal(r.read_usize()?, r.read_i64()?),
         56 => OpCode::GetLocalList(r.read_usize()?, r.read_usize()?),
+        59 => OpCode::GetLocalListOffset(r.read_usize()?, r.read_usize()?, r.read_i64()?),
+        60 => OpCode::SetLocalListOffset(r.read_usize()?, r.read_usize()?, r.read_i64()?),
+        61 => {
+            let a_slot = r.read_usize()?; let b_slot = r.read_usize()?;
+            let cmp = match r.read_u8()? {
+                0 => CmpKind::Lt, 1 => CmpKind::Gt, 2 => CmpKind::Lte,
+                3 => CmpKind::Gte, 4 => CmpKind::Eq, 5 => CmpKind::Neq,
+                _ => return Err(SpadeError::compile("Invalid CmpKind byte", None)),
+            };
+            OpCode::CmpLocalJumpFalse { a_slot, b_slot, cmp, target: r.read_usize()? }
+        }
         other => return Err(SpadeError::compile(format!("Unknown opcode byte {other}"), None)),
     })
 }

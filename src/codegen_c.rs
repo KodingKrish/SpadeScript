@@ -19,6 +19,24 @@ const C_RUNTIME_PREAMBLE: &str = r#"
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifdef __TINYC__
+#define __builtin_expect(x, v) (x)
+#endif
+#ifdef _WIN32
+#include <windows.h>
+static double ss_now_sec(void) {
+    LARGE_INTEGER freq, cnt;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&cnt);
+    return (double)cnt.QuadPart / (double)freq.QuadPart;
+}
+#else
+static double ss_now_sec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+#endif
 
 typedef enum {
     SS_NULL = 0, SS_INT, SS_FLOAT, SS_BOOL, SS_STR, SS_RAW, SS_LIST, SS_DIC, SS_OBJ
@@ -76,7 +94,7 @@ static inline SSVal ss_str(const char *s) {
 
 static SSList *ss_list_new_cap(size_t cap) {
     SSList *l = (SSList *)malloc(sizeof(SSList));
-    l->len = 0; l->cap = cap > 0 ? cap : 4;
+    l->len = 0; l->cap = cap > 16 ? cap : 16;
     l->items = (SSVal *)malloc(l->cap * sizeof(SSVal));
     return l;
 }
@@ -232,6 +250,13 @@ static inline SSVal ss_gte(SSVal a, SSVal b) {
     if (__builtin_expect(a.tag == SS_INT && b.tag == SS_INT, 1)) return ss_bool(a.as.i >= b.as.i);
     return ss_bool((a.tag == SS_FLOAT ? a.as.f : (double)a.as.i) >= (b.tag == SS_FLOAT ? b.as.f : (double)b.as.i));
 }
+static inline bool ss_cond_lt(SSVal a, SSVal b) { return __builtin_expect(a.tag == SS_INT && b.tag == SS_INT, 1) ? (a.as.i < b.as.i) : ss_truthy(ss_lt(a, b)); }
+static inline bool ss_cond_gt(SSVal a, SSVal b) { return __builtin_expect(a.tag == SS_INT && b.tag == SS_INT, 1) ? (a.as.i > b.as.i) : ss_truthy(ss_gt(a, b)); }
+static inline bool ss_cond_lte(SSVal a, SSVal b) { return __builtin_expect(a.tag == SS_INT && b.tag == SS_INT, 1) ? (a.as.i <= b.as.i) : ss_truthy(ss_lte(a, b)); }
+static inline bool ss_cond_gte(SSVal a, SSVal b) { return __builtin_expect(a.tag == SS_INT && b.tag == SS_INT, 1) ? (a.as.i >= b.as.i) : ss_truthy(ss_gte(a, b)); }
+static inline bool ss_cond_eq(SSVal a, SSVal b) { return ss_eq_bool(a, b); }
+static inline bool ss_cond_neq(SSVal a, SSVal b) { return !ss_eq_bool(a, b); }
+static inline void ss_inc(SSVal *v, int64_t d) { if (__builtin_expect(v->tag == SS_INT, 1)) v->as.i += d; else *v = ss_add(*v, ss_int(d)); }
 static inline SSVal ss_neg(SSVal a) {
     if (a.tag == SS_INT) return ss_int(-a.as.i);
     if (a.tag == SS_FLOAT) return ss_float(-a.as.f);
@@ -294,25 +319,24 @@ static SSVal ss_cast_float(SSVal v) {
     ss_throw("Cannot cast to float"); return ss_float(0.0);
 }
 
-static struct { char *id; struct timespec ts; bool active; } ss_timers[64];
+static struct { char *id; double start_s; bool active; } ss_timers[64];
 static void ss_timer_start(SSVal idv) {
     char *id = ss_to_cstr(idv);
     for (int i = 0; i < 64; i++) {
         if (!ss_timers[i].active || strcmp(ss_timers[i].id, id) == 0) {
             if (!ss_timers[i].active) ss_timers[i].id = ss_str(id).as.s;
             ss_timers[i].active = true;
-            clock_gettime(CLOCK_MONOTONIC, &ss_timers[i].ts);
+            ss_timers[i].start_s = ss_now_sec();
             free(id); return;
         }
     }
     free(id);
 }
 static SSVal ss_timer_read(SSVal idv) {
-    char *id = ss_to_cstr(idv); struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
+    char *id = ss_to_cstr(idv); double now = ss_now_sec();
     for (int i = 0; i < 64; i++) {
         if (ss_timers[i].active && strcmp(ss_timers[i].id, id) == 0) {
-            double dt = (double)(now.tv_sec - ss_timers[i].ts.tv_sec) + (double)(now.tv_nsec - ss_timers[i].ts.tv_nsec) * 1e-9;
-            free(id); return ss_float(dt);
+            free(id); return ss_float(now - ss_timers[i].start_s);
         }
     }
     free(id); return ss_float(0.0);
@@ -368,33 +392,41 @@ pub fn build_native_executable(src_path: &Path, out_path: &Path) -> Result<(), S
     fs::write(&c_tmp, &c_code)
         .map_err(|e| SpadeError::compile(format!("Failed to write temp C file: {e}"), None))?;
 
-    let cc = std::env::var("CC")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "cc".to_string());
-
-    let status = Command::new(&cc)
-        .args([
-            "-O3",
-            "-march=native",
-            "-ffast-math",
-            "-std=c11",
-            "-Wno-unused-function",
-            "-Wno-unused-variable",
-            "-Wno-unused-but-set-variable",
-        ])
-        .arg(&c_tmp)
-        .arg("-o")
-        .arg(out_path)
-        .arg("-lm")
-        .status()
-        .map_err(|e| SpadeError::compile(format!("Failed to invoke C compiler '{cc}': {e}"), None))?;
+    let cc = find_c_compiler();
+    let is_tcc = cc.to_ascii_lowercase().contains("tcc");
+    let mut cmd = Command::new(&cc);
+    if !is_tcc {
+        cmd.args(["-O3", "-std=c11", "-Wno-unused-function", "-Wno-unused-variable", "-Wno-unused-but-set-variable"]);
+    }
+    cmd.arg(&c_tmp).arg("-o").arg(out_path);
+    if !cfg!(windows) {
+        cmd.arg("-lm");
+    }
+    let status = cmd.status().map_err(|e| SpadeError::compile(format!("Failed to invoke C compiler '{cc}': {e}"), None))?;
 
     let _ = fs::remove_file(&c_tmp);
     if !status.success() {
         return Err(SpadeError::compile(format!("C compiler '{cc}' failed with status {status}"), None));
     }
     Ok(())
+}
+
+fn find_c_compiler() -> String {
+    if let Ok(cc) = std::env::var("CC") && !cc.is_empty() { return cc; }
+    if let Ok(exe) = std::env::current_exe() && let Some(dir) = exe.parent() {
+        let tools = dir.join("tools");
+        let candidates = [
+            tools.join("tcc").join("tcc.exe"),
+            tools.join("tcc").join("tcc"),
+            tools.join("mingw").join("bin").join("gcc.exe"),
+            tools.join("gcc").join("bin").join("gcc.exe"),
+            tools.join("gcc"),
+        ];
+        for c in candidates {
+            if c.is_file() { return c.to_string_lossy().into_owned(); }
+        }
+    }
+    if cfg!(windows) { "gcc".to_string() } else { "cc".to_string() }
 }
 
 struct CCodegen {
@@ -445,6 +477,15 @@ impl CCodegen {
                 let raw = PathBuf::from(module);
                 cands.push(raw.with_extension("ss"));
                 cands.push(raw);
+                if let Ok(exe) = std::env::current_exe() && let Some(exe_dir) = exe.parent() {
+                    let lib_dir = exe_dir.join("libraries");
+                    let lp = lib_dir.join(module);
+                    cands.push(lp.with_extension("ss"));
+                    cands.push(lp);
+                    let dotted = lib_dir.join(module.replace(".", "/"));
+                    cands.push(dotted.with_extension("ss"));
+                    cands.push(dotted);
+                }
                 let Some(path) = cands.into_iter().find(|p| p.is_file()) else {
                     return Err(SpadeError::compile(format!("Imported module '{module}' not found"), None));
                 };
@@ -596,6 +637,21 @@ impl CCodegen {
         Ok(())
     }
 
+    fn emit_cond_bool(&mut self, expr: &Expr) -> Result<String, SpadeError> {
+        if let Expr::Binary { left, op, right, .. } = expr {
+            let fname = match op {
+                BinaryOp::Lt => Some("ss_cond_lt"), BinaryOp::Gt => Some("ss_cond_gt"),
+                BinaryOp::Lte => Some("ss_cond_lte"), BinaryOp::Gte => Some("ss_cond_gte"),
+                BinaryOp::Eq => Some("ss_cond_eq"), BinaryOp::Neq => Some("ss_cond_neq"),
+                _ => None,
+            };
+            if let Some(f) = fname {
+                return Ok(format!("{f}({}, {})", self.emit_expr(left)?, self.emit_expr(right)?));
+            }
+        }
+        Ok(format!("ss_truthy({})", self.emit_expr(expr)?))
+    }
+
     fn is_declared_local(&self, name: &str) -> bool {
         self.local_scopes.iter().rev().any(|s| s.contains(name))
     }
@@ -627,7 +683,17 @@ impl CCodegen {
             Stmt::Assign { target, value, .. } => {
                 let rhs = self.emit_expr(value)?;
                 match target {
-                    AssignTarget::Var(name) => { let _ = writeln!(self.out, "{pad}v_{name} = {rhs};"); }
+                    AssignTarget::Var(name) => {
+                        if let Expr::Binary { left, op, right, .. } = value
+                            && let (Expr::Ident(ln, _), Expr::Int(d, _)) = (left.as_ref(), right.as_ref())
+                            && ln == name && matches!(op, BinaryOp::Add | BinaryOp::Sub)
+                        {
+                            let delta = if *op == BinaryOp::Add { *d } else { -*d };
+                            let _ = writeln!(self.out, "{pad}ss_inc(&v_{name}, {delta}LL);");
+                        } else {
+                            let _ = writeln!(self.out, "{pad}v_{name} = {rhs};");
+                        }
+                    }
                     AssignTarget::Index { object, index } => {
                         let o = self.emit_expr(object)?;
                         let idx = self.emit_expr(index)?;
@@ -643,7 +709,7 @@ impl CCodegen {
                 for (i, (opt_cond, body)) in branches.iter().enumerate() {
                     let kw = if i == 0 { "if" } else { "else if" };
                     let cond_c = match opt_cond {
-                        Some(c) => format!("ss_truthy({})", self.emit_expr(c)?),
+                        Some(c) => self.emit_cond_bool(c)?,
                         None => "1".to_string(),
                     };
                     let _ = writeln!(self.out, "{pad}{kw} ({cond_c}) {{");
@@ -661,8 +727,8 @@ impl CCodegen {
                 }
             }
             Stmt::While { cond, body, .. } => {
-                let cc = self.emit_expr(cond)?;
-                let _ = writeln!(self.out, "{pad}while (ss_truthy({cc})) {{");
+                let cc = self.emit_cond_bool(cond)?;
+                let _ = writeln!(self.out, "{pad}while ({cc}) {{");
                 self.local_scopes.push(HashSet::new());
                 for s in body { self.emit_stmt(s, indent + 2)?; }
                 self.local_scopes.pop();

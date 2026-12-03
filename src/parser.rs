@@ -35,6 +35,12 @@ impl Parser {
         else { Err(SpadeError::parse(format!("Expected {expected:?}, found {}", tok.kind), tok.span)) }
     }
 
+    fn peek_is_key_ident(&self) -> bool { matches!(self.peek().kind, TokenKind::Ident(_) | TokenKind::Set | TokenKind::Get | TokenKind::Loop | TokenKind::Lock | TokenKind::Event | TokenKind::Var | TokenKind::Case) }
+    fn expect_key_ident(&mut self) -> Result<(String, Span), SpadeError> {
+        let tok = self.peek().clone();
+        let n = match tok.kind { TokenKind::Ident(s) => s, TokenKind::Set => "set".into(), TokenKind::Get => "get".into(), TokenKind::Loop => "loop".into(), TokenKind::Lock => "lock".into(), TokenKind::Event => "event".into(), TokenKind::Var => "var".into(), TokenKind::Case => "case".into(), _ => return Err(SpadeError::parse(format!("Expected identifier, found {}", tok.kind), tok.span)) };
+        self.advance(); Ok((n, tok.span))
+    }
     fn expect_ident(&mut self) -> Result<(String, Span), SpadeError> {
         let tok = self.peek().clone();
         match tok.kind {
@@ -519,7 +525,7 @@ impl Parser {
             match self.peek().kind {
                 TokenKind::Dot => {
                     let span = self.advance().span;
-                    let (field, _) = self.expect_ident()?;
+                    let (field, _) = self.expect_key_ident()?;
                     expr = Expr::Member { object: Box::new(expr), field, span };
                 }
                 TokenKind::LBracket => {
@@ -539,9 +545,9 @@ impl Parser {
         let mut named_mode = false;
         while !self.is_eof() && self.peek().kind != TokenKind::RBracket {
             if self.peek().kind == TokenKind::Pipe { self.advance(); named_mode = true; continue; }
-            let is_named = named_mode || (matches!(self.peek().kind, TokenKind::Ident(_)) && self.peek_at(1).is_some_and(|t| t.kind == TokenKind::Colon));
+            let is_named = named_mode || (self.peek_is_key_ident() && self.peek_at(1).is_some_and(|t| t.kind == TokenKind::Colon));
             if is_named {
-                let (key, _) = self.expect_ident()?;
+                let (key, _) = self.expect_key_ident()?;
                 self.expect(TokenKind::Colon)?;
                 args.push(CallArg::Named { key, value: self.parse_expr()? });
             } else {

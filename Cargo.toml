@@ -7,6 +7,7 @@ description = "Tokenizer, Bytecode Compiler, and Virtual Machine for SpadeScript
 
 [lib]
 name = "spadescript"
+crate-type = ["rlib", "cdylib"]
 path = "src/lib.rs"
 
 [[bin]]
