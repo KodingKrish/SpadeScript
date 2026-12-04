@@ -16,10 +16,25 @@ if [ -n "${GH_PAT:-}" ]; then
   export GH_PAT
 fi
 
-echo "[1/5] Building OS bundles, language wrappers, and web bundle..."
+REMOTE_HOST="github.com/KodingKrish/SpadeScript.git"
+if [ -n "${GH_PAT:-}" ]; then
+  AUTH_URL="https://KodingKrish:${GH_PAT}@${REMOTE_HOST}"
+  git remote set-url origin "$AUTH_URL"
+  trap 'git remote set-url origin "https://${REMOTE_HOST}" >/dev/null 2>&1 || true' EXIT
+fi
+
+echo "[1/6] Fetching and merging remote origin/main first..."
+git config user.name "${GIT_USER_NAME:-KodingKrish}"
+git config user.email "${GIT_USER_EMAIL:-KodingKrish@users.noreply.github.com}"
+git fetch origin main
+if git show-ref --verify --quiet refs/remotes/origin/main; then
+  git merge --no-edit origin/main
+fi
+
+echo "[2/6] Building OS bundles, language wrappers, and web bundle..."
 python3 "$REPO_ROOT/tools/build_spadescript_all.py" --emit-warm
 
-echo "[2/5] Packaging compiled OS and language targets into dist/releases/..."
+echo "[3/6] Packaging compiled OS and language targets into dist/releases/..."
 REL_DIR="$REPO_ROOT/dist/releases"
 rm -rf "$REL_DIR"
 mkdir -p "$REL_DIR"
@@ -46,33 +61,24 @@ fi
 
 ls -lh "$REL_DIR"
 
-echo "[3/5] Running tests, StressTesters, benchmarks, and archive checks..."
+echo "[4/6] Running tests, StressTesters, benchmarks, and archive checks..."
 python3 "$REPO_ROOT/tools/run_all_tests_and_benchmarks.py" --stress-limit "$STRESS_LIMIT"
 for archive in "$REL_DIR"/*.tar.gz; do
   tar -tzf "$archive" >/dev/null
 done
 echo "Verified $(find "$REL_DIR" -maxdepth 1 -name '*.tar.gz' | wc -l) release archive(s)."
 
-echo "[4/5] Committing and pushing repository changes to GitHub..."
-git config user.name "${GIT_USER_NAME:-KodingKrish}"
-git config user.email "${GIT_USER_EMAIL:-KodingKrish@users.noreply.github.com}"
+echo "[5/6] Committing and pushing repository changes to GitHub..."
 git add -A
 if ! git diff --cached --quiet; then
   git commit -m "$COMMIT_MSG"
-fi
-
-REMOTE_HOST="github.com/KodingKrish/SpadeScript.git"
-if [ -n "${GH_PAT:-}" ]; then
-  AUTH_URL="https://KodingKrish:${GH_PAT}@${REMOTE_HOST}"
-  git remote set-url origin "$AUTH_URL"
-  trap 'git remote set-url origin "https://${REMOTE_HOST}" >/dev/null 2>&1 || true' EXIT
 fi
 
 git tag -f "$TAG"
 git push -u origin main
 git push -f origin "refs/tags/${TAG}"
 
-echo "[5/5] Publishing compiled OS & language archives to GitHub Release ${TAG}..."
+echo "[6/6] Publishing compiled OS & language archives to GitHub Release ${TAG}..."
 python3 "$REPO_ROOT/tools/publish_github_release.py" \
   --repo "KodingKrish/SpadeScript" \
   --tag "$TAG" \
