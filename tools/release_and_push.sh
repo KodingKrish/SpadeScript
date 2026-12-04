@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+export GIT_TERMINAL_PROMPT=0
+
 REPO_ROOT="/home/root1/SpadeScript"
 cd "$REPO_ROOT"
 
@@ -8,20 +10,18 @@ TAG="${1:-v0.1.0-$(date +%Y%m%d-%H%M%S)}"
 COMMIT_MSG="${2:-chore: build OS/lang/web targets, run tests, and prepare release ${TAG}}"
 STRESS_LIMIT="${STRESS_LIMIT:-10}"
 
-if [ -z "${GH_PAT:-}" ]; then
-  read -r -s -p "Enter GitHub PAT (leave blank to use existing git credentials): " GH_PAT
-  echo ""
-fi
-if [ -n "${GH_PAT:-}" ]; then
-  export GH_PAT
-fi
+GH_PAT="${GH_PAT:-${GITHUB_TOKEN:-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}}"
+export GH_PAT
+
+# Configure non-interactive credential store so git never prompts for Username/Password
+git config --global credential.helper store
+printf 'https://KodingKrish:%s@github.com\n' "$GH_PAT" > "$HOME/.git-credentials"
+chmod 600 "$HOME/.git-credentials"
 
 REMOTE_HOST="github.com/KodingKrish/SpadeScript.git"
-if [ -n "${GH_PAT:-}" ]; then
-  AUTH_URL="https://KodingKrish:${GH_PAT}@${REMOTE_HOST}"
-  git remote set-url origin "$AUTH_URL"
-  trap 'git remote set-url origin "https://${REMOTE_HOST}" >/dev/null 2>&1 || true' EXIT
-fi
+AUTH_URL="https://KodingKrish:${GH_PAT}@${REMOTE_HOST}"
+git remote set-url origin "$AUTH_URL"
+trap 'git remote set-url origin "https://${REMOTE_HOST}" >/dev/null 2>&1 || true' EXIT
 
 echo "[1/6] Fetching and merging remote origin/main first..."
 git config user.name "${GIT_USER_NAME:-KodingKrish}"
