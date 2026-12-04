@@ -1,0 +1,15 @@
+[package]
+name = "spadescript"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Tokenizer, Bytecode Compiler, and Virtual Machine for SpadeScript"
+
+[lib]
+name = "spadescript"
+crate-type = ["rlib", "cdylib"]
+path = "src/lib.rs"
+
+[[bin]]
+name = "spadescript"
+path = "src/main.rs"

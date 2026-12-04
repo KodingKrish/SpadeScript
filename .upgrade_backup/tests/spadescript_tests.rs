@@ -1,0 +1,125 @@
+use spadescript::bytecode::CompiledModule;
+use spadescript::token::TokenKind;
+use spadescript::vm::{BufferHostIo, Vm};
+use spadescript::{compile_source, run_source_captured, tokenize_source};
+use std::fs;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[test]
+fn test_tokenizer_comments_and_strings() {
+    let src = r#"
+        // line comment
+        /* big ass comment */
+        write["test"];
+        write[r"903890fu90gf''' "" dhuidhd"];
+        write[f"hello, i am f(name)"];
+    "#;
+    let tokens = tokenize_source(src).expect("tokenize failed");
+    assert!(tokens.iter().any(|t| matches!(&t.kind, TokenKind::Str(s) if s == "test")));
+    assert!(tokens.iter().any(|t| matches!(&t.kind, TokenKind::RawStr(s) if s.contains("dhuidhd"))));
+    assert!(tokens.iter().any(|t| matches!(&t.kind, TokenKind::FStr(s) if s.contains("f(name)"))));
+}
+
+#[test]
+fn test_variables_lock_and_cast() {
+    let src = r#"
+        var name[str] = ["gopa"]; var num = [50]; var fval[float] = [0.18393]; var empty[int] = [int];
+        lock var locked_v = ["ooo"]; lock num;
+        write[name]; write[cast[num, str]]; write[cast[num, string]]; write[fval]; write[empty];
+    "#;
+    let host = run_source_captured(src, vec![], None).expect("run failed");
+    assert_eq!(host.output, vec!["gopa", "50", "50", "0.18393", "0"]);
+    assert!(run_source_captured("lock var x = [1]; x = 2;", vec![], None).is_err());
+}
+
+#[test]
+fn test_control_flow_and_loops() {
+    let src = r#"
+        if[1 = 1] then { write["pandi"]; } else if { write["gopa"]; } else { write["ooo"]; };
+        var i = [0];
+        while[i < 3] then { i = i + 1; if[i = 2] then { break[]; }; };
+        write[i];
+        loop[3] { write["hai :3"]; };
+    "#;
+    let host = run_source_captured(src, vec![], None).expect("run failed");
+    assert_eq!(host.output, vec!["pandi", "2", "hai :3", "hai :3", "hai :3"]);
+}
+
+#[test]
+fn test_sets_and_functions() {
+    let src = r#"
+        set["jara"] { case[1] { write[1]; }; case[2] { write[":D"]; }; case[3] { write["haiwa"]; }; };
+        var r = [jara[1]]; write[r]; jara[2];
+        define gopal[a, b | somethinghere: c] { return[a + b + c] | [int]; };
+        write[gopal[10, 20 | somethinghere: 5]];
+    "#;
+    let host = run_source_captured(src, vec![], None).expect("run failed");
+    assert_eq!(host.output, vec!["1", "1", ":D", "35"]);
+}
+
+#[test]
+fn test_classes_and_program_init() {
+    let src = r#"
+        class fruits[a, b, c, self] {
+            define _loadout_ { self.a = a self.b = b self.c = c };
+            define egg[self] { write[self.a] };
+        };
+        program initalize[] {
+            var f = [fruits["apple", "banana", "cherry"]];
+            f.egg[]; write[f.c];
+        };
+    "#;
+    let host = run_source_captured(src, vec![], None).expect("run failed");
+    assert_eq!(host.output, vec!["apple", "cherry"]);
+}
+
+#[test]
+fn test_labels_visibility_and_closures() {
+    let src = r#"
+        if[0 = 0] then (label: "gogo") { private var name[str] = ["meow"]; write[name]; };
+        write[gogo.write];
+        var name[str] = ["kaddy"](label: "ah"); write[name]; write[ah];
+        define gopaal[a, b, c](label: "meow") { private var item[str] = ["oreo"]; return[f"i like f(item), f(a), f(b), f(c)"]; };
+        write[meow.item]; write[meow["a", "ooo", "meow"]];
+    "#;
+    let host = run_source_captured(src, vec![], None).expect("run failed");
+    assert_eq!(host.output, vec!["meow", "meow", "kaddy", "kaddy", "oreo", "i like oreo, a, ooo, meow"]);
+}
+
+#[test]
+fn test_lists_dics_stdlib_and_attempt_file() {
+    let tmp = std::env::temp_dir().join(format!("ss_test_{}.txt", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+    let p = tmp.to_string_lossy().replace('\\', "/");
+    let src = format!(r#"
+        get "ss.math";
+        var list[list] = ["meow", "cats", "something"]; list.add["egg"]; list.append["toast"]; write[list[4]];
+        var dih[dic] = [{{"pool": ":3", "meow": "cat", "number": 10}}]; write[dih["pool"]]; write[dih.number];
+        attempt {{ file[m:"r" | p:"{p}.missing"]; }} handle[error] {{ write["caught"]; }};
+        file[m:"w" | p:"{p}" | w:"hai :D"];
+        write[file[mode;"read" | path:"{p}" | raw:False]];
+        write[sqrt[16]];
+    "#);
+    let host = run_source_captured(&src, vec![], None).expect("run failed");
+    let _ = fs::remove_file(&tmp);
+    assert_eq!(host.output, vec!["toast", ":3", "10", "caught", "hai :D", "4"]);
+}
+
+#[test]
+fn test_events_timers_input_random_and_line_jump() {
+    let src = r#"
+        write["hi"];
+        line[line[1], col[1] | stopAt[loop: 2]];
+        event something { write["meow"]; };
+        run_event[something];
+        write[input["echo: "]];
+        start_timer<"1">[]; var t = [<timer | "1">]; timer<"1">[clear];
+        var r = [<random[1, 10]>]; write[r >= 1 and r <= 10];
+        write[<key | "a", was_pressed>]; write[<Mouse | x>];
+    "#;
+    let decoded = CompiledModule::from_bytes(&compile_source(src).unwrap().to_bytes()).unwrap();
+    let mut host = BufferHostIo::new(vec!["echoed".into()]);
+    host.key_states.insert(("a".into(), "was_pressed".into()), true);
+    host.mouse_pos = (120, 240);
+    Vm::new(decoded, &mut host, None).run().unwrap();
+    assert_eq!(host.output, vec!["hi", "hi", "hi", "meow", "echoed", "True", "True", "120"]);
+}

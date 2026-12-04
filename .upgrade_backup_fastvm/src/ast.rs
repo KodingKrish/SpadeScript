@@ -1,0 +1,110 @@
+use crate::span::Span;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Visibility { Default, Private, Public, Global }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValueType { Str, Int, List, Dic, Raw, Float, Null, Bool }
+
+impl ValueType {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "str" | "string" => Some(Self::Str), "int" => Some(Self::Int),
+            "list" => Some(Self::List), "dic" => Some(Self::Dic),
+            "raw" => Some(Self::Raw), "float" => Some(Self::Float),
+            "null" => Some(Self::Null), "bool" => Some(Self::Bool),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Program { pub statements: Vec<Stmt> }
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ParamSpec { Positional(String), NamedAlias { external_key: String, local_name: String } }
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FnDecl {
+    pub visibility: Visibility, pub name: String, pub params: Vec<ParamSpec>,
+    pub body: Vec<Stmt>, pub label: Option<String>, pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AssignTarget {
+    Var(String), Field { object: Expr, field: String }, Index { object: Expr, index: Expr },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Stmt {
+    VarDecl {
+        visibility: Visibility, locked: bool, name: String, forced_type: Option<ValueType>,
+        init: Option<Expr>, label: Option<String>, span: Span,
+    },
+    LockVar { name: String, span: Span },
+    Assign { target: AssignTarget, value: Expr, span: Span },
+    If { branches: Vec<(Option<Expr>, Vec<Stmt>)>, else_branch: Option<Vec<Stmt>>, label: Option<String>, span: Span },
+    While { cond: Expr, body: Vec<Stmt>, label: Option<String>, span: Span },
+    Loop { count: Expr, body: Vec<Stmt>, label: Option<String>, span: Span },
+    Break { span: Span },
+    GotoLine { target_line: Expr, target_col: Expr, stop_at: Option<Expr>, span: Span },
+    SetDecl { name: String, cases: Vec<(Expr, Vec<Stmt>)>, span: Span },
+    DefineFn(FnDecl),
+    Return { value: Option<Expr>, ret_type: Option<ValueType>, span: Span },
+    ProgramInit { name: String, body: Vec<Stmt>, label: Option<String>, span: Span },
+    GetImport { module: String, span: Span },
+    ClassDecl { visibility: Visibility, name: String, params: Vec<String>, methods: Vec<FnDecl>, span: Span },
+    AttemptHandle { try_body: Vec<Stmt>, err_var: String, handle_body: Vec<Stmt>, span: Span },
+    EventDecl { name: String, body: Vec<Stmt>, span: Span },
+    RunEvent { name: String, span: Span },
+    ExprStmt { expr: Expr, span: Span },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CallArg { Positional(Expr), Named { key: String, value: Expr } }
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FileArg { pub key: String, pub value: Expr }
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum FStrPart { Text(String), Interp(Expr) }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOp { Neg, Not }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinaryOp { Add, Sub, Mul, Div, Mod, Eq, Neq, Lt, Gt, Lte, Gte, And, Or }
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Expr {
+    Int(i64, Span), Float(f64, Span), Str(String, Span), RawStr(String, Span),
+    Bool(bool, Span), Null(Span), Ident(String, Span), TypeDefault(ValueType, Span),
+    ListLit(Vec<Expr>, Span), DicLit(Vec<(Expr, Expr)>, Span), FString(Vec<FStrPart>, Span),
+    Unary { op: UnaryOp, expr: Box<Expr>, span: Span },
+    Binary { left: Box<Expr>, op: BinaryOp, right: Box<Expr>, span: Span },
+    Member { object: Box<Expr>, field: String, span: Span },
+    BracketCall { callee: Box<Expr>, args: Vec<CallArg>, span: Span },
+    FileOp { args: Vec<FileArg>, span: Span },
+    Cast { expr: Box<Expr>, target: ValueType, span: Span },
+    Random { min: Box<Expr>, max: Box<Expr>, span: Span },
+    TimerRead { id: Box<Expr>, span: Span },
+    TimerCmd { id: Box<Expr>, action: String, span: Span },
+    KeyQuery { key: Box<Expr>, query: String, span: Span },
+    MouseQuery { axis: String, span: Span },
+}
+
+impl Expr {
+    pub fn span(&self) -> Span {
+        match self {
+            Expr::Int(_, s) | Expr::Float(_, s) | Expr::Str(_, s) | Expr::RawStr(_, s)
+            | Expr::Bool(_, s) | Expr::Null(s) | Expr::Ident(_, s) | Expr::TypeDefault(_, s)
+            | Expr::ListLit(_, s) | Expr::DicLit(_, s) | Expr::FString(_, s)
+            | Expr::Unary { span: s, .. } | Expr::Binary { span: s, .. }
+            | Expr::Member { span: s, .. } | Expr::BracketCall { span: s, .. }
+            | Expr::FileOp { span: s, .. } | Expr::Cast { span: s, .. }
+            | Expr::Random { span: s, .. } | Expr::TimerRead { span: s, .. }
+            | Expr::TimerCmd { span: s, .. } | Expr::KeyQuery { span: s, .. }
+            | Expr::MouseQuery { span: s, .. } => *s,
+        }
+    }
+}
