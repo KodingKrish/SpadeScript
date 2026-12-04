@@ -1,0 +1,1093 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SpadeScript Language &amp; IDE Reference</title>
+  <style>
+    * { box-sizing: border-box; border-radius: 0 !important; box-shadow: none !important; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      background-color: #16161d;
+      background-image:
+        linear-gradient(to right, rgba(255, 255, 255, 0.045) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(255, 255, 255, 0.045) 1px, transparent 1px);
+      background-size: 28px 28px;
+      color: #f3f4f8;
+      line-height: 1.55;
+      font-size: 14px;
+    }
+
+    /* Top IDE Menu & Level Bar */
+    .topnav {
+      position: sticky;
+      top: 0;
+      z-index: 100;
+      background: #0d0e13;
+      border-bottom: 1px solid #2a2d3a;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 12px;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .brand-group {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 700;
+      font-size: 14px;
+      color: #ffffff;
+      text-decoration: none;
+      border: 1px solid #383c4e;
+      padding: 4px 10px;
+      background: #14161f;
+    }
+    .brand-gem {
+      width: 10px;
+      height: 10px;
+      background: #b84a14;
+      border: 1px solid #ff8a4c;
+      display: inline-block;
+      transform: rotate(45deg);
+    }
+    .ide-menu-strip {
+      display: flex;
+      gap: 12px;
+      font-size: 12px;
+      color: #aeb4c7;
+    }
+    .ide-menu-strip span {
+      cursor: default;
+    }
+    .nav-pills {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .nav-pill {
+      border: 1px solid #383c4e;
+      background: #14161f;
+      color: #d6dae6;
+      padding: 4px 10px;
+      font-family: inherit;
+      font-size: 11px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .nav-pill.active, .nav-pill:hover {
+      background: #b84a14;
+      border-color: #ff8a4c;
+      color: #ffffff;
+    }
+    .menu-btn {
+      display: none;
+      border: 1px solid #383c4e;
+      background: #14161f;
+      color: #ffffff;
+      padding: 4px 8px;
+      font-family: inherit;
+      font-weight: 700;
+      cursor: pointer;
+    }
+
+    /* Layout */
+    .layout {
+      display: flex;
+      min-height: calc(100vh - 46px);
+    }
+
+    /* Left IDE Sidebar with color-dot function sets */
+    .sidebar {
+      width: 276px;
+      flex-shrink: 0;
+      background: #0c0d12;
+      border-right: 1px solid #262936;
+      padding: 12px 0 40px;
+      position: sticky;
+      top: 46px;
+      height: calc(100vh - 46px);
+      overflow-y: auto;
+    }
+    .search-box {
+      padding: 0 12px 12px;
+      border-bottom: 1px solid #262936;
+    }
+    .search-input {
+      width: 100%;
+      padding: 7px 9px;
+      border: 1px solid #34384a;
+      background: #14161f;
+      color: #f3f4f8;
+      font-family: inherit;
+      font-size: 12px;
+      outline: none;
+    }
+    .search-input:focus {
+      border-color: #79b8ff;
+    }
+    .search-input::placeholder {
+      color: #7a8096;
+    }
+    .search-meta {
+      font-size: 11px;
+      color: #9ba1b8;
+      margin-top: 6px;
+    }
+    .side-group-title {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      color: #cbd1e3;
+      padding: 12px 12px 6px;
+      border-bottom: 1px solid #1e212c;
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      display: inline-block;
+      flex-shrink: 0;
+    }
+    .dot-beg { background: #43a047; }
+    .dot-int { background: #79b8ff; }
+    .dot-pro { background: #d4621f; }
+
+    .side-link {
+      display: block;
+      padding: 6px 12px 6px 24px;
+      color: #b7bdd0;
+      text-decoration: none;
+      font-size: 12.5px;
+      border-bottom: 1px solid #161822;
+    }
+    .side-link:hover {
+      background: #161924;
+      color: #ffffff;
+    }
+    .side-link.active {
+      background: #1e2230;
+      color: #79b8ff;
+      border-left: 3px solid #d4621f;
+      padding-left: 21px;
+      font-weight: 700;
+    }
+    .side-link.hidden-item, .side-group-title.hidden-item {
+      display: none;
+    }
+
+    /* Main Workspace Canvas */
+    .main {
+      flex: 1;
+      min-width: 0;
+      padding: 20px 24px 64px;
+    }
+    .hero {
+      background: #101116;
+      border: 1px solid #2b2f3d;
+      padding: 18px 20px;
+      margin-bottom: 20px;
+    }
+    .hero h1 {
+      margin: 0 0 8px;
+      font-size: 19px;
+      color: #ffffff;
+      letter-spacing: 0.4px;
+    }
+    .hero p {
+      margin: 0 0 12px;
+      color: #c5cadb;
+    }
+    .hero-tags {
+      display: flex;
+      gap: 7px;
+      flex-wrap: wrap;
+    }
+    .hero-tag {
+      border: 1px solid #35394b;
+      background: #171922;
+      color: #79b8ff;
+      padding: 3px 8px;
+      font-size: 12px;
+    }
+
+    /* Code Block Cards matching UI blocks */
+    section.doc-section {
+      background: #101116;
+      border: 1px solid #2b2f3d;
+      padding: 16px 20px;
+      margin-bottom: 20px;
+    }
+    section.doc-section.hidden-item {
+      display: none;
+    }
+    .section-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      background: #151720;
+      border: 1px solid #282c3a;
+      padding: 8px 12px;
+      margin-bottom: 14px;
+    }
+    .section-header h2 {
+      margin: 0;
+      font-size: 14px;
+      color: #9ba1b8;
+      font-weight: 700;
+    }
+    .level-badge {
+      font-size: 10px;
+      font-weight: 700;
+      padding: 2px 7px;
+      text-transform: uppercase;
+    }
+    .badge-beginner {
+      background: rgba(67, 160, 71, 0.16);
+      color: #81c784;
+      border: 1px solid #43a047;
+    }
+    .badge-intermediate {
+      background: rgba(121, 184, 255, 0.14);
+      color: #79b8ff;
+      border: 1px solid #457bb8;
+    }
+    .badge-pro {
+      background: rgba(212, 98, 31, 0.18);
+      color: #ff9c63;
+      border: 1px solid #b84a14;
+    }
+
+    p { margin: 0 0 10px; color: #d5d9e6; }
+    ul { margin: 0 0 12px; padding-left: 20px; color: #d5d9e6; }
+    li { margin-bottom: 4px; }
+
+    /* Highlighted Code Blocks with bracket/pipe accents */
+    .example-box {
+      background: #0b0c10;
+      border: 1px solid #272b38;
+      border-left: 3px solid #6a388c;
+      padding: 12px;
+      margin: 12px 0;
+    }
+    .example-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 8px;
+      gap: 8px;
+    }
+    .example-title {
+      font-weight: 700;
+      font-size: 12px;
+      color: #9ba1b8;
+    }
+    .copy-btn {
+      background: #161822;
+      color: #e4e7f2;
+      border: 1px solid #3a3f54;
+      padding: 3px 9px;
+      font-family: inherit;
+      font-size: 11px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .copy-btn:hover {
+      background: #b84a14;
+      border-color: #ff8a4c;
+      color: #ffffff;
+    }
+
+    pre {
+      margin: 0;
+      background: #101116;
+      color: #f3f4f8;
+      padding: 11px 13px;
+      border: 1px solid #232734;
+      overflow-x: auto;
+      font-size: 13px;
+      line-height: 1.55;
+    }
+    code {
+      border: 1px solid #2c3040;
+      padding: 0 4px;
+      background: #171923;
+      color: #79b8ff;
+      font-size: 0.94em;
+    }
+    pre code {
+      border: none;
+      padding: 0;
+      background: transparent;
+      color: inherit;
+    }
+
+    /* Syntax token colors from SpadeScript UI */
+    .tok-cmt { color: #6f768d; font-style: italic; }
+    .tok-kw  { color: #9ea5bc; }
+    .tok-fn  { color: #79b8ff; }
+    .tok-str { color: #7cd67a; }
+    .tok-num { color: #a7c957; }
+    .tok-var { color: #e59a52; }
+    .tok-brk { color: #4c8dff; font-weight: 700; }
+    .tok-pip { color: #d4621f; font-weight: 700; }
+    .tok-lbl { color: #b784e8; }
+
+    .callout {
+      border: 1px solid #34394d;
+      border-left: 3px solid #d4621f;
+      padding: 10px 12px;
+      margin: 12px 0;
+      background: #141620;
+      color: #dce0ed;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 12px 0;
+      font-size: 13px;
+      background: #0d0e14;
+    }
+    th, td {
+      border: 1px solid #262a38;
+      padding: 7px 10px;
+      text-align: left;
+      vertical-align: top;
+    }
+    th {
+      background: #161924;
+      color: #ffffff;
+      font-weight: 700;
+      border-bottom: 2px solid #3b4054;
+    }
+
+    .empty-search {
+      display: none;
+      border: 1px solid #383d52;
+      padding: 28px;
+      text-align: center;
+      background: #101116;
+    }
+    .empty-search.visible { display: block; }
+
+    @media (max-width: 860px) {
+      .ide-menu-strip { display: none; }
+      .menu-btn { display: inline-block; }
+      .sidebar {
+        display: none;
+        position: fixed;
+        left: 0;
+        top: 46px;
+        z-index: 90;
+        width: 100%;
+        height: calc(100vh - 46px);
+      }
+      .sidebar.open { display: block; }
+      .main { padding: 14px; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topnav">
+    <div class="brand-group">
+      <button class="menu-btn" id="menuToggle" aria-label="Toggle navigation">MENU</button>
+      <a class="brand" href="#intro"><span class="brand-gem"></span>SPADESCRIPT DOCS</a>
+      <div class="ide-menu-strip" aria-hidden="true">
+        <span>File</span><span>Edit</span><span>Selection</span><span>Languages</span><span>View</span><span>Run</span><span>Terminal</span>
+      </div>
+    </div>
+    <div class="nav-pills" role="group" aria-label="Filter by experience level">
+      <button class="nav-pill active" data-level="all">ALL</button>
+      <button class="nav-pill" data-level="beginner">BEGINNER</button>
+      <button class="nav-pill" data-level="intermediate">INTERMEDIATE</button>
+      <button class="nav-pill" data-level="pro">PRO</button>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar" id="sidebar">
+      <div class="search-box">
+        <input
+          type="search"
+          id="searchInput"
+          class="search-input"
+          placeholder="Search functions, keywords, nodes..."
+          aria-label="Search SpadeScript documentation"
+        />
+        <div class="search-meta" id="searchMeta">Showing all topics</div>
+      </div>
+
+      <div class="side-group-title"><span class="dot dot-beg"></span>Beginner</div>
+      <a class="side-link" href="#intro" data-level="beginner">Intro &amp; Comments</a>
+      <a class="side-link" href="#variables-types" data-level="beginner">Variables, Types, Lock &amp; Cast</a>
+      <a class="side-link" href="#strings-io-time" data-level="beginner">Strings, Input, Wait &amp; Color</a>
+      <a class="side-link" href="#conditions-loops" data-level="beginner">If/Else, While, Loop &amp; Break</a>
+      <a class="side-link" href="#sets-line" data-level="beginner">Set / Case &amp; Line Jump</a>
+
+      <div class="side-group-title"><span class="dot dot-int"></span>Intermediate</div>
+      <a class="side-link" href="#functions-subfuncs" data-level="intermediate">Functions &amp; Subfunctions</a>
+      <a class="side-link" href="#lists-dics" data-level="intermediate">Lists, Dics &amp; Var Ops</a>
+      <a class="side-link" href="#angle-helpers" data-level="intermediate">Angle Ops &amp; Input State</a>
+      <a class="side-link" href="#scope-labels-declare" data-level="intermediate">Scope, Labels &amp; Declare</a>
+      <a class="side-link" href="#errors-events-timers" data-level="intermediate">Errors, Events &amp; Timers</a>
+      <a class="side-link" href="#classes-program" data-level="intermediate">Classes &amp; Program Init</a>
+
+      <div class="side-group-title"><span class="dot dot-pro"></span>Professional</div>
+      <a class="side-link" href="#nodefig-system" data-level="pro">NodeFig Visual Graphs</a>
+      <a class="side-link" href="#terminal-shells" data-level="pro">Terminal &amp; Multi-Shell</a>
+      <a class="side-link" href="#modules-brackets-api" data-level="pro">Get, Custom Brackets &amp; API</a>
+      <a class="side-link" href="#godot-ide-cache" data-level="pro">Godot, Hashcodes &amp; Load</a>
+      <a class="side-link" href="#full-index" data-level="pro">Complete Function &amp; Keyword Index</a>
+    </aside>
+
+    <main class="main" id="mainContent">
+      <div class="hero">
+        <h1>SPADESCRIPT LANGUAGE &amp; IDE SPECIFICATION</h1>
+        <p>
+          Full reference covering every construct, helper operator, scope rule, label/declare feature, NodeFig graph, terminal/shell API, custom bracket, live network API, and Godot integration from <code>SpadeScript.txt</code>, styled with the SpadeScript dark grid canvas and syntax palette.
+        </p>
+        <div class="hero-tags">
+          <span class="hero-tag">var / lock / cast</span>
+          <span class="hero-tag">set / case / line</span>
+          <span class="hero-tag">subfunction</span>
+          <span class="hero-tag">label / declare</span>
+          <span class="hero-tag">NodeFig</span>
+          <span class="hero-tag">terminal.shell</span>
+          <span class="hero-tag">bracket make</span>
+          <span class="hero-tag">api</span>
+        </div>
+      </div>
+
+      <div class="empty-search" id="emptySearch">
+        <p><strong>No matching topics found.</strong></p>
+        <p>Try searching for: subfunction, NodeFig, declare, terminal.shell, bracket make, api, separate, overwrite</p>
+      </div>
+
+      <!-- BEGINNER -->
+      <section class="doc-section" id="intro" data-level="beginner">
+        <div class="section-header">
+          <h2>INTRO, COMMENTS &amp; WRITE</h2>
+          <span class="level-badge badge-beginner">BEGINNER</span>
+        </div>
+        <p>
+          SpadeScript uses square brackets for calls, arguments, conditions, and values, and curly braces for code blocks. Statements terminate with <code>;</code>.
+        </p>
+        <div class="example-box">
+          <div class="example-top">
+            <span class="example-title">Click Me to Rename | Code Block — comments_and_write.ss</span>
+            <button class="copy-btn" onclick="copyCode(this)">COPY</button>
+          </div>
+          <pre><code><span class="tok-cmt">// Single-line comment</span>
+
+<span class="tok-cmt">/*
+    Multi-line block comment
+*/</span>
+
+<span class="tok-fn">write</span><span class="tok-brk">[</span><span class="tok-str">"test"</span><span class="tok-brk">]</span>;</code></pre>
+        </div>
+      </section>
+
+      <section class="doc-section" id="variables-types" data-level="beginner">
+        <div class="section-header">
+          <h2>VARIABLES, TYPES, LOCK &amp; CAST</h2>
+          <span class="level-badge badge-beginner">BEGINNER</span>
+        </div>
+        <p>
+          Declare variables with <code>var</code> (either forced type <code>var name[type] = [...]</code> or inferred <code>var name = [...]</code>). Lock variables against reassignment using <code>lock var</code> or <code>lock name</code>, and convert types using <code>cast[val, type]</code>.
+        </p>
+        <div class="example-box">
+          <div class="example-top">
+            <span class="example-title">Click Me to Rename | Code Block — types_lock_cast.ss</span>
+            <button class="copy-btn" onclick="copyCode(this)">COPY</button>
+          </div>
+          <pre><code><span class="tok-kw">var</span> <span class="tok-var">forced</span><span class="tok-brk">[</span><span class="tok-fn">str</span><span class="tok-brk">]</span> = <span class="tok-brk">[</span><span class="tok-str">"gopa"</span><span class="tok-brk">]</span>;
+<span class="tok-kw">var</span> <span class="tok-var">auto_var</span> = <span class="tok-brk">[</span><span class="tok-str">"gopa"</span><span class="tok-brk">]</span>;
+
+<span class="tok-kw">lock var</span> <span class="tok-var">locked_init</span> = <span class="tok-brk">[</span><span class="tok-str">"ooo"</span><span class="tok-brk">]</span>;
+<span class="tok-kw">var</span> <span class="tok-var">mutable_first</span> = <span class="tok-brk">[</span><span class="tok-str">"ooo"</span><span class="tok-brk">]</span>;
+<span class="tok-kw">lock</span> <span class="tok-var">mutable_first</span>;
+
+<span class="tok-fn">cast</span><span class="tok-brk">[</span><span class="tok-var">name</span>, <span class="tok-fn">str</span><span class="tok-brk">]</span>;
+<span class="tok-fn">cast</span><span class="tok-brk">[</span><span class="tok-var">name</span>, <span class="tok-fn">string</span><span class="tok-brk">]</span>;</code></pre>
+        </div>
+        <table>
+          <thead>
+            <tr><th>TYPE</th><th>DESCRIPTION / EXAMPLE</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>str</code></td><td>String, e.g. <code>"looks like this"</code></td></tr>
+            <tr><td><code>int</code></td><td>Integer, e.g. <code>50</code></td></tr>
+            <tr><td><code>float</code></td><td>Floating-point number, e.g. <code>0.18393</code></td></tr>
+            <tr><td><code>list</code></td><td>Ordered list, e.g. <code>["gogo", "yee", "egg"]</code></td></tr>
+            <tr><td><code>dic</code></td><td>Dictionary, e.g. <code>{"pool": ":3", "meow": "cat", "number": 10}</code></td></tr>
+            <tr><td><code>raw</code></td><td>Raw bytes</td></tr>
+            <tr><td><code>null</code></td><td>Literal nothing</td></tr>
+          </tbody>
+        </table>
+      </section>
+
+      <section class="doc-section" id="strings-io-time" data-level="beginner">
+        <div class="section-header">
+          <h2>STRINGS, INPUT, WAIT &amp; COLOR</h2>
+          <span class="level-badge badge-beginner">BEGINNER</span>
+        </div>
+        <p>
+          SpadeScript supports normal strings (<code>"..."</code> with <code>+</code> concatenation), f-strings (<code>f"... f(expr) ..."</code>), and raw strings (<code>r"..."</code>). Console input uses <code>input[...]</code>, delays use <code>wait[seconds[...]]</code>, and output styling uses <code>.color[...]</code>.
+        </p>
+        <div class="example-box">
+          <div class="example-top">
+            <span class="example-title">Click Me to Rename | Code Block — strings_io_time_color.ss</span>
+            <button class="copy-btn" onclick="copyCode(this)">COPY</button>
+          </div>
+          <pre><code><span class="tok-fn">write</span><span class="tok-brk">[</span><span class="tok-str">f"hello, i am </span><span class="tok-brk">f(</span><span class="tok-var">name</span><span class="tok-brk">)</span><span class="tok-str">"</span><span class="tok-brk">]</span>;
+<span class="tok-fn">write</span><span class="tok-brk">[</span><span class="tok-str">"hello, i am "</span> + <span class="tok-var">name</span><span class="tok-brk">]</span>;
+<span class="tok-fn">write</span><span class="tok-brk">[</span><span class="tok-str">r"903890fu90gf''' &quot;&quot; dhuidhd"</span><span class="tok-brk">]</span>;
+
+<span class="tok-fn">write</span><span class="tok-brk">[</span><span class="tok-fn">input</span><span class="tok-brk">[</span><span class="tok-str">"echo: "</span><span class="tok-brk">]]</span>;
+<span class="tok-fn">wait</span><span class="tok-brk">[</span><span class="tok-fn">seconds</span><span class="tok-brk">[</span><span class="tok-num">10</span><span class="tok-brk">]]</span>;
+
+<span class="tok-fn">write</span><span class="tok-brk">[</span><span class="tok-str">"hello"</span><span class="tok-brk">]</span>.<span class="tok-fn">color</span><span class="tok-brk">[</span><span class="tok-str">"red"</span><span class="tok-brk">]</span>;
+<span class="tok-cmt">// .color[...] also accepts a hex value or number value</span></code></pre>
+        </div>
+      </section>
+
+      <section class="doc-section" id="conditions-loops" data-level="beginner">
+        <div class="section-header">
+          <h2>IF / ELSE, WHILE, LOOP &amp; BREAK</h2>
+          <span class="level-badge badge-beginner">BEGINNER</span>
+        </div>
+        <p>
+          Use <code>if[...] then { ... }</code>, <code>else if ... { ... }</code>, and <code>else { ... }</code> for branching; <code>while [...] then { ... }</code> or <code>loop[n] { ... }</code> for repetition; and <code>break[]</code> to exit loops. Math operators include <code>+</code>, <code>-</code>, <code>*</code>, <code>/</code>, <code>%</code>, and comparisons include <code>&gt;</code>, <code>&lt;</code>, <code>!=</code>, <code>=</code>.
+        </p>
+        <div class="example-box">
+          <div class="example-top">
+            <span class="example-title">Click Me to Rename | Code Block — flow_and_loops.ss</span>
+            <button class="copy-btn" onclick="copyCode(this)">COPY</button>
+          </div>
+          <pre><code><span class="tok-kw">if</span><span class="tok-brk">[</span><span class="tok-num">1</span> = <span class="tok-num">1</span><span class="tok-brk">]</span> <span class="tok-kw">then</span> {
+    <span class="tok-fn">write</span><span class="tok-brk">[</span><span class="tok-str">"pandi"</span><span class="tok-brk">]</span>;
+} <span class="tok-kw">else if</span> {
+    <span class="tok-fn">write</span><span class="tok-brk">[</span><span class="tok-str">"gopa"</span><span class="tok-brk">]</span>;
+} <span class="tok-kw">else</span> {
+    <span class="tok-fn">write</span><span class="tok-brk">[</span><span class="tok-str">"ooo"</span><span class="tok-brk">]</span>;
+};
+
+<span class="tok-kw">while</span> <span class="tok-brk">[</span><span class="tok-num">1</span>=<span class="tok-num">1</span><span class="tok-brk">]</span> <span class="tok-kw">then</span> {
+    <span class="tok-fn">write</span><span class="tok-brk">[</span><span class="tok-str">"ogogog"</span><span class="tok-brk">]</span>;
+    <span class="tok-fn">break</span><span class="tok-brk">[]</span>;
+};
+
+<span class="tok-kw">loop</span><span class="tok-brk">[</span><span class="tok-num">5</span><span class="tok-brk">]</span> {
+    <span class="tok-fn">write</span><span class="tok-brk">[</span><span class="tok-str">"hai :3"</span><span class="tok-brk">]</span>;
+};</code></pre>
+        </div>
+      </section>
+
+      <section class="doc-section" id="sets-line" data-level="beginner">
+        <div class="section-header">
+          <h2>SET / CASE &amp; LINE JUMP</h2>
+          <span class="level-badge badge-beginner">BEGINNER</span>
+        </div>
+        <p>
+          <code>set["name"] { case[val] { ... }; ... }</code> creates a callable switch/case block (invoked as <code>name[val]</code>). <code>line[...]</code> jumps execution to a specified line and column with an optional stop condition.
+        </p>
+        <div class="example-box">
+          <div class="example-top">
+            <span class="example-title">Click Me to Rename | Code Block — set_and_line.ss</span>
+            <button class="copy-btn" onclick="copyCode(this)">COPY</button>
+          </div>
+          <pre><code><span class="tok-kw">set</span><span class="tok-brk">[</span><span class="tok-str">"jara"</span><span class="tok-brk">]</span> {
+    <span class="tok-kw">case</span><span class="tok-brk">[</span><span class="tok-num">1</span><span class="tok-brk">]</span> {
+        <span class="tok-fn">write</span><span class="tok-brk">[</span><span class="tok-num">1</span><span class="tok-brk">]</span>;
+    };
+    <span class="tok-kw">case</span><span class="tok-brk">[</span><span class="tok-num">2</span><span class="tok-brk">]</span> {
+        <span class="tok-fn">write</span><span class="tok-brk">[</span><span class="tok-str">":D"</span><span class="tok-brk">]</span>;
+    };
+    <span class="tok-kw">case</span><span class="tok-brk">[</span><span class="tok-num">3</span><span class="tok-brk">]</span> {
+        <span class="tok-fn">write</span><span class="tok-brk">[</span><span class="tok-str">"haiwa"</span><span class="tok-brk">]</span>;
+    };
+};
+
+<span class="tok-fn">jara</span><span class="tok-brk">[</span><span class="tok-num">1</span><span class="tok-brk">]</span>;
+
+<span class="tok-fn">line</span><span class="tok-brk">[</span><span class="tok-fn">line</span><span class="tok-brk">[</span><span class="tok-num">1</span><span class="tok-brk">]</span>, <span class="tok-fn">col</span><span class="tok-brk">[</span><span class="tok-num">1</span><span class="tok-brk">]</span> <span class="tok-pip">|</span> <span class="tok-fn">stopAt</span><span class="tok-brk">[</span><span class="tok-var">loop</span>: <span class="tok-num">2</span><span class="tok-brk">]]</span>;</code></pre>
+        </div>
+      </section>
+
+      <!-- INTERMEDIATE -->
+      <section class="doc-section" id="functions-subfuncs" data-level="intermediate">
+        <div class="section-header">
+          <h2>FUNCTIONS &amp; SUBFUNCTIONS</h2>
+          <span class="level-badge badge-intermediate">INTERMEDIATE</span>
+        </div>
+        <p>
+          Define functions with <code>define name[params | named_param: val] { ... }</code> and return values with <code>return[expr] | [type]</code> (return type cast is optional). Functions can also declare <code>subfunction[...]</code> blocks and read <code>&lt;subfunction&gt;</code>.
+        </p>
+        <div class="example-box">
+          <div class="example-top">
+            <span class="example-title">Click Me to Rename | Code Block — functions_and_subfunctions.ss</span>
+            <button class="copy-btn" onclick="copyCode(this)">COPY</button>
+          </div>
+          <pre><code><span class="tok-kw">define</span> <span class="tok-fn">gopal</span><span class="tok-brk">[</span><span class="tok-var">a</span>, <span class="tok-var">b</span> <span class="tok-pip">|</span> <span class="tok-var">somethinghere</span>: <span class="tok-var">c</span><span class="tok-brk">]</span> {
+    <span class="tok-kw">return</span><span class="tok-brk">[</span><span class="tok-var">a</span>+<span class="tok-var">b</span>+<span class="tok-var">c</span><span class="tok-brk">]</span> <span class="tok-pip">|</span> <span class="tok-brk">[</span><span class="tok-fn">int</span><span class="tok-brk">]</span>;
+};
+
+<span class="tok-kw">define</span> <span class="tok-fn">kitty</span><span class="tok-brk">[</span><span class="tok-var">a</span>, <span class="tok-var">b</span>, <span class="tok-var">c</span> <span class="tok-pip">|</span> <span class="tok-fn">subfunction</span>: <span class="tok-brk">[]]</span> {
+    <span class="tok-fn">write</span><span class="tok-brk">[</span><span class="tok-str">"meow"</span><span class="tok-brk">]</span>;
+}
+<span class="tok-fn">subfunction</span><span class="tok-brk">[</span><span class="tok-str">"pandi"</span><span class="tok-brk">]</span>;
+{
+    <span class="tok-fn">write</span><span class="tok-brk">[</span><span class="tok-str">"meow"</span><span class="tok-brk">]</span>;
+}
+<span class="tok-fn">subfunction</span><span class="tok-brk">[</span><span class="tok-str">"gogo"</span><span class="tok-brk">]</span>;
+{
+    <span class="tok-fn">write</span><span class="tok-brk">[</span><span class="tok-str">"as an example"</span> + <span class="tok-brk">&lt;</span><span class="tok-fn">subfunction</span><span class="tok-brk">&gt;]</span>;
+};</code></pre>
+        </div>
+      </section>
+
+      <section class="doc-section" id="lists-dics" data-level="intermediate">
+        <div class="section-header">
+          <h2>LISTS, DICTIONARIES &amp; VAR OPS</h2>
+          <span class="level-badge badge-intermediate">INTERMEDIATE</span>
+        </div>
+        <p>
+          Lists support <code>.add[...]</code>, <code>.append[...]</code>, <code>.list[index_or_item]</code>, <code>.list.add[...]</code>, <code>.list.insert[item | at: pos]</code>, and <code>.list.remove[...]</code>. Dictionaries support <code>.dic[key_or_val]</code>, <code>.dic.add[{...}]</code>, <code>.dic.remove[{...}]</code>, <code>.dic.overwrite[...]</code>, and <code>.dic.order[key]</code>. Variables also expose <code>.var.insert[...]</code> and <code>.var.overwrite[...]</code>.
+        </p>
+        <div class="example-box">
+          <div class="example-top">
+            <span class="example-title">Click Me to Rename | Code Block — collections_and_var_ops.ss</span>
+            <button class="copy-btn" onclick="copyCode(this)">COPY</button>
+          </div>
+          <pre><code><span class="tok-kw">var</span> <span class="tok-var">list</span><span class="tok-brk">[</span><span class="tok-fn">list</span><span class="tok-brk">]</span> = <span class="tok-brk">[</span><span class="tok-str">"meow"</span>, <span class="tok-str">"cats"</span>, <span class="tok-str">"something"</span><span class="tok-brk">]</span>;
+<span class="tok-var">list</span>.<span class="tok-fn">add</span><span class="tok-brk">[</span><span class="tok-str">"egg"</span><span class="tok-brk">]</span>;
+<span class="tok-var">list</span>.<span class="tok-fn">append</span><span class="tok-brk">[</span><span class="tok-str">"egg"</span><span class="tok-brk">]</span>;
+
+<span class="tok-kw">var</span> <span class="tok-var">smth</span><span class="tok-brk">[]</span> = <span class="tok-brk">[</span><span class="tok-str">"item1"</span>, <span class="tok-str">"item2"</span>, <span class="tok-str">"item3"</span><span class="tok-brk">]</span>;
+<span class="tok-var">smth</span>.<span class="tok-fn">list</span><span class="tok-brk">[</span><span class="tok-num">1</span><span class="tok-brk">]</span>;
+<span class="tok-var">smth</span>.<span class="tok-fn">list</span><span class="tok-brk">[</span><span class="tok-str">"item1"</span><span class="tok-brk">]</span>;
+<span class="tok-var">smth</span>.<span class="tok-fn">list.add</span><span class="tok-brk">[</span><span class="tok-str">"mango"</span><span class="tok-brk">]</span>;
+<span class="tok-var">smth</span>.<span class="tok-fn">list.insert</span><span class="tok-brk">[</span><span class="tok-str">"apple"</span> <span class="tok-pip">|</span> <span class="tok-var">at</span>: <span class="tok-num">4</span><span class="tok-brk">]</span>;
+<span class="tok-var">smth</span>.<span class="tok-fn">list.remove</span><span class="tok-brk">[</span><span class="tok-num">1</span><span class="tok-brk">]</span>;
+
+<span class="tok-kw">var</span> <span class="tok-var">potato</span><span class="tok-brk">[]</span> = {
+    <span class="tok-str">"fruit"</span>: <span class="tok-str">"mango"</span>,
+    <span class="tok-str">"veg"</span>: <span class="tok-str">"beans"</span>,
+    <span class="tok-str">"food"</span>: <span class="tok-str">"pizza"</span>
+};
+<span class="tok-var">potato</span>.<span class="tok-fn">dic</span><span class="tok-brk">[</span><span class="tok-str">"fruit"</span><span class="tok-brk">]</span>;
+<span class="tok-var">potato</span>.<span class="tok-fn">dic</span><span class="tok-brk">[</span><span class="tok-str">"mango"</span><span class="tok-brk">]</span>;
+<span class="tok-var">potato</span>.<span class="tok-fn">dic.add</span><span class="tok-brk">[</span>{<span class="tok-str">"poles"</span>: <span class="tok-str">"north"</span>}<span class="tok-brk">]</span>;
+<span class="tok-var">potato</span>.<span class="tok-fn">dic.remove</span><span class="tok-brk">[</span>{<span class="tok-str">"a"</span>: <span class="tok-str">"b"</span>}<span class="tok-brk">]</span>;
+<span class="tok-var">potato</span>.<span class="tok-fn">dic.overwrite</span><span class="tok-brk">[</span>{<span class="tok-str">"veg"</span>: <span class="tok-str">"beans"</span>} <span class="tok-pip">|</span> {<span class="tok-str">"a"</span>: <span class="tok-str">"b"</span>}<span class="tok-brk">]</span>;
+<span class="tok-var">potato</span>.<span class="tok-fn">dic.order</span><span class="tok-brk">[</span><span class="tok-str">"fruit"</span><span class="tok-brk">]</span>;
+
+<span class="tok-kw">var</span> <span class="tok-var">egg</span><span class="tok-brk">[]</span> = <span class="tok-brk">[</span><span class="tok-str">"manuscript"</span><span class="tok-brk">]</span>;
+<span class="tok-var">egg</span>.<span class="tok-fn">var.insert</span><span class="tok-brk">[</span><span class="tok-str">"are called cats in english"</span><span class="tok-brk">]</span>;
+<span class="tok-var">egg</span>.<span class="tok-fn">var.overwrite</span><span class="tok-brk">[</span><span class="tok-str">"manuscript"</span> <span class="tok-pip">|</span> <span class="tok-str">"cats"</span><span class="tok-brk">]</span>;
+<span class="tok-var">egg</span>.<span class="tok-fn">var.overwrite</span><span class="tok-brk">[</span><span class="tok-brk">&lt;</span><span class="tok-kw">from</span> <span class="tok-num">1</span> <span class="tok-kw">to</span> <span class="tok-num">4</span><span class="tok-brk">&gt;</span> <span class="tok-pip">|</span> <span class="tok-str">"kits"</span><span class="tok-brk">]</span>;</code></pre>
+        </div>
+      </section>
+
+      <section class="doc-section" id="angle-helpers" data-level="intermediate">
+        <div class="section-header">
+          <h2>ANGLE EXPRESSIONS &amp; INPUT STATE</h2>
+          <span class="level-badge badge-intermediate">INTERMEDIATE</span>
+        </div>
+        <p>
+          Angle expressions <code>&lt;...&gt;</code> evaluate inline values for search (<code>&lt;find ... in ...&gt;</code>), random numbers/strings with optional seed (<code>&lt;random[min, max]&gt;</code>, <code>&lt;random from a to b | seed: n&gt;</code>), slicing (<code>&lt;separate ... a to b&gt;</code>), ranges (<code>&lt;from a to b&gt;</code>), types (<code>&lt;type of ...&gt;</code>, also <code>type[...]</code>), timers (<code>&lt;timer | "id"&gt;</code>), keyboard keys, and mouse coordinates.
+        </p>
+        <div class="example-box">
+          <div class="example-top">
+            <span class="example-title">Click Me to Rename | Code Block — angle_expressions.ss</span>
+            <button class="copy-btn" onclick="copyCode(this)">COPY</button>
+          </div>
+          <pre><code><span class="tok-kw">var</span> <span class="tok-var">cat</span><span class="tok-brk">[]</span> = <span class="tok-brk">[</span><span class="tok-str">"meow kitty cat"</span><span class="tok-brk">]</span>;
+<span class="tok-fn">write</span><span class="tok-brk">[</span><span class="tok-brk">&lt;</span><span class="tok-fn">find</span> <span class="tok-str">"w"</span> <span class="tok-kw">in</span> <span class="tok-var">cat</span><span class="tok-brk">&gt;]</span>;
+<span class="tok-fn">write</span><span class="tok-brk">[</span><span class="tok-brk">&lt;</span><span class="tok-fn">random</span><span class="tok-brk">[</span><span class="tok-num">1</span>, <span class="tok-num">10</span><span class="tok-brk">]&gt;]</span>;
+<span class="tok-fn">write</span><span class="tok-brk">[</span><span class="tok-brk">&lt;</span><span class="tok-fn">random</span> <span class="tok-kw">from</span> <span class="tok-num">0</span> <span class="tok-kw">to</span> <span class="tok-num">128</span><span class="tok-brk">&gt;]</span>;
+<span class="tok-brk">&lt;</span><span class="tok-fn">random</span> <span class="tok-kw">from</span> <span class="tok-num">0</span> <span class="tok-kw">to</span> <span class="tok-num">128</span> <span class="tok-pip">|</span> <span class="tok-var">seed</span>: <span class="tok-num">398427</span><span class="tok-brk">&gt;</span>;
+<span class="tok-brk">&lt;</span><span class="tok-fn">separate</span> <span class="tok-var">cat</span> <span class="tok-num">6</span> <span class="tok-kw">to</span> <span class="tok-num">9</span><span class="tok-brk">&gt;</span>;
+
+<span class="tok-brk">&lt;</span><span class="tok-fn">type of</span> <span class="tok-var">variable_name</span><span class="tok-brk">&gt;</span>;
+<span class="tok-fn">type</span><span class="tok-brk">[</span><span class="tok-var">variable_name</span><span class="tok-brk">]</span>;
+
+<span class="tok-brk">&lt;</span><span class="tok-fn">key</span> <span class="tok-pip">|</span> <span class="tok-str">"a"</span>, <span class="tok-var">was_pressed</span><span class="tok-brk">&gt;</span>;
+<span class="tok-brk">&lt;</span><span class="tok-fn">key</span> <span class="tok-pip">|</span> <span class="tok-str">"a"</span>, <span class="tok-var">is_held</span><span class="tok-brk">&gt;</span>;
+<span class="tok-brk">&lt;</span><span class="tok-fn">Mouse</span> <span class="tok-pip">|</span> <span class="tok-var">x</span><span class="tok-brk">&gt;</span>;
+<span class="tok-brk">&lt;</span><span class="tok-fn">Mouse</span> <span class="tok-pip">|</span> <span class="tok-var">y</span><span class="tok-brk">&gt;</span>;</code></pre>
+        </div>
+      </section>
+
+      <section class="doc-section" id="scope-labels-declare" data-level="intermediate">
+        <div class="section-header">
+          <h2>SCOPE, LABELS &amp; DECLARE</h2>
+          <span class="level-badge badge-intermediate">INTERMEDIATE</span>
+        </div>
+        <p>
+          Scope modifiers (<code>private</code>, <code>public</code>, <code>global</code>) apply to variables, functions, events, and labels. <code>(label: "name")</code> attaches an alias or exposes internal/private members (such as <code>gogo.write</code> or <code>meow.item</code>), and <code>label["alias"] = ...</code> binds aliases. <code>declare[... | name: "new_name"]</code> renames/declares an item while retiring its previous name.
+        </p>
+        <div class="example-box">
+          <div class="example-top">
+            <span class="example-title">Click Me to Rename | Code Block — scope_labels_declare.ss</span>
+            <button class="copy-btn" onclick="copyCode(this)">COPY</button>
+          </div>
+          <pre><code><span class="tok-kw">private var</span> <span class="tok-var">priv_name</span><span class="tok-brk">[</span><span class="tok-fn">str</span><span class="tok-brk">]</span> = <span class="tok-brk">[</span><span class="tok-str">"kitty"</span><span class="tok-brk">]</span>;
+<span class="tok-kw">public var</span> <span class="tok-var">pub_name</span><span class="tok-brk">[</span><span class="tok-fn">str</span><span class="tok-brk">]</span> = <span class="tok-brk">[</span><span class="tok-str">"kitty"</span><span class="tok-brk">]</span>;
+<span class="tok-kw">global var</span> <span class="tok-var">glob_name</span><span class="tok-brk">[</span><span class="tok-fn">str</span><span class="tok-brk">]</span> = <span class="tok-brk">[</span><span class="tok-str">"kitty"</span><span class="tok-brk">]</span>;
+<span class="tok-kw">private define</span> <span class="tok-fn">something</span><span class="tok-brk">[]</span>;
+
+<span class="tok-kw">if</span><span class="tok-brk">[</span><span class="tok-num">0</span> = <span class="tok-num">0</span><span class="tok-brk">]</span> <span class="tok-kw">then</span> <span class="tok-brk">(</span><span class="tok-lbl">label</span>: <span class="tok-str">"gogo"</span><span class="tok-brk">)</span> {
+    <span class="tok-kw">private var</span> <span class="tok-var">name</span><span class="tok-brk">[</span><span class="tok-fn">str</span><span class="tok-brk">]</span> = <span class="tok-brk">[</span><span class="tok-str">"meow"</span><span class="tok-brk">]</span>;
+    <span class="tok-fn">write</span><span class="tok-brk">[</span><span class="tok-var">name</span><span class="tok-brk">]</span>;
+};
+<span class="tok-fn">write</span><span class="tok-brk">[</span><span class="tok-lbl">gogo</span>.<span class="tok-fn">write</span><span class="tok-brk">]</span>;
+
+<span class="tok-kw">var</span> <span class="tok-var">name</span><span class="tok-brk">[</span><span class="tok-fn">str</span><span class="tok-brk">]</span> = <span class="tok-brk">[</span><span class="tok-str">"kaddy"</span><span class="tok-brk">](</span><span class="tok-lbl">label</span>: <span class="tok-str">"ah"</span><span class="tok-brk">)</span>;
+<span class="tok-fn">write</span><span class="tok-brk">[</span><span class="tok-var">name</span><span class="tok-brk">]</span>;
+<span class="tok-fn">write</span><span class="tok-brk">[</span><span class="tok-lbl">ah</span><span class="tok-brk">]</span>;
+
+<span class="tok-kw">define</span> <span class="tok-fn">gopaal</span><span class="tok-brk">[</span><span class="tok-var">a</span>, <span class="tok-var">b</span>, <span class="tok-var">c</span><span class="tok-brk">](</span><span class="tok-lbl">label</span>: <span class="tok-str">"meow"</span><span class="tok-brk">)</span> {
+    <span class="tok-kw">private var</span> <span class="tok-var">item</span><span class="tok-brk">[</span><span class="tok-fn">str</span><span class="tok-brk">]</span> = <span class="tok-brk">[</span><span class="tok-str">"oreo"</span><span class="tok-brk">]</span>;
+    <span class="tok-kw">return</span><span class="tok-brk">[</span><span class="tok-str">f"i like </span><span class="tok-brk">f(</span><span class="tok-var">item</span><span class="tok-brk">)</span><span class="tok-str">, </span><span class="tok-brk">f(</span><span class="tok-var">a</span><span class="tok-brk">)</span><span class="tok-str">, </span><span class="tok-brk">f(</span><span class="tok-var">b</span><span class="tok-brk">)</span><span class="tok-str">, </span><span class="tok-brk">f(</span><span class="tok-var">c</span><span class="tok-brk">)</span><span class="tok-str">"</span><span class="tok-brk">]</span>;
+};
+<span class="tok-fn">write</span><span class="tok-brk">[</span><span class="tok-lbl">meow</span>.<span class="tok-var">item</span><span class="tok-brk">]</span>;
+<span class="tok-fn">ah</span><span class="tok-brk">[</span><span class="tok-str">"a"</span>, <span class="tok-str">"ooo"</span>, <span class="tok-str">"meow"</span><span class="tok-brk">]</span>;
+
+<span class="tok-lbl">label</span>.<span class="tok-fn">godot.smth.GetNode</span><span class="tok-brk">[</span><span class="tok-var">type</span>: <span class="tok-str">"Node3D"</span> <span class="tok-pip">|</span> <span class="tok-var">name</span>: <span class="tok-str">"hi"</span><span class="tok-brk">]</span>;
+<span class="tok-lbl">label</span><span class="tok-brk">[</span><span class="tok-str">"meow"</span><span class="tok-brk">]</span> = <span class="tok-brk">[</span><span class="tok-fn">Customfunc</span><span class="tok-brk">[</span><span class="tok-num">50</span>, <span class="tok-num">50</span><span class="tok-brk">]</span>;<span class="tok-brk">]</span>;
+<span class="tok-kw">var</span> <span class="tok-var">balls</span><span class="tok-brk">[](</span><span class="tok-lbl">label</span>: <span class="tok-str">"ooo"</span> <span class="tok-pip">|</span> <span class="tok-var">scope</span>: <span class="tok-str">"public"</span><span class="tok-brk">)</span>;
+<span class="tok-kw">public label</span><span class="tok-brk">[</span><span class="tok-str">"ooo"</span><span class="tok-brk">]</span> = <span class="tok-kw">var</span> <span class="tok-var">balls</span><span class="tok-brk">[]</span>;
+<span class="tok-kw">private label</span><span class="tok-brk">[</span><span class="tok-str">"ooo"</span><span class="tok-brk">]</span> = <span class="tok-kw">var</span> <span class="tok-var">balls</span><span class="tok-brk">[]</span>;
+
+<span class="tok-fn">declare</span><span class="tok-brk">[</span><span class="tok-fn">customfunc</span><span class="tok-brk">[]</span> <span class="tok-pip">|</span> <span class="tok-var">name</span>: <span class="tok-str">"hai"</span><span class="tok-brk">]</span>;
+<span class="tok-fn">hai</span><span class="tok-brk">[]</span>;</code></pre>
+        </div>
+      </section>
+
+      <section class="doc-section" id="errors-events-timers" data-level="intermediate">
+        <div class="section-header">
+          <h2>ERRORS, EVENTS &amp; TIMERS</h2>
+          <span class="level-badge badge-intermediate">INTERMEDIATE</span>
+        </div>
+        <p>
+          Catch runtime errors using <code>attempt { ... } handle[error] { ... }</code> and emit warnings/errors via <code>warn[...]</code> and <code>error[...]</code>. Declare scoped <code>event</code> blocks/messages and control named timers with <code>timer.set</code> and <code>timer.clear</code>.
+        </p>
+        <div class="example-box">
+          <div class="example-top">
+            <span class="example-title">Click Me to Rename | Code Block — errors_events_timers.ss</span>
+            <button class="copy-btn" onclick="copyCode(this)">COPY</button>
+          </div>
+          <pre><code><span class="tok-kw">attempt</span> {
+    <span class="tok-fn">file</span><span class="tok-brk">[</span><span class="tok-var">m</span>:<span class="tok-str">"r"</span> <span class="tok-pip">|</span> <span class="tok-var">p</span>:<span class="tok-str">"c:/fake_file.txt"</span><span class="tok-brk">]</span>;
+} <span class="tok-kw">handle</span><span class="tok-brk">[</span><span class="tok-var">error</span><span class="tok-brk">]</span> {
+    <span class="tok-fn">write</span><span class="tok-brk">[</span><span class="tok-str">f"Something went wrong: </span><span class="tok-brk">f(</span><span class="tok-var">error</span><span class="tok-brk">)</span><span class="tok-str">"</span><span class="tok-brk">]</span>;
+};
+
+<span class="tok-fn">warn</span><span class="tok-brk">[</span><span class="tok-str">"ohnoes"</span><span class="tok-brk">]</span>;
+<span class="tok-fn">error</span><span class="tok-brk">[</span><span class="tok-str">"crap"</span><span class="tok-brk">]</span>;
+
+<span class="tok-kw">event</span> <span class="tok-brk">[</span><span class="tok-str">"something"</span><span class="tok-brk">]</span> {
+    <span class="tok-fn">write</span><span class="tok-brk">[</span><span class="tok-str">"meow"</span><span class="tok-brk">]</span>;
+};
+<span class="tok-kw">event</span> <span class="tok-var">something</span>;
+<span class="tok-kw">private event</span> <span class="tok-var">something</span>;
+<span class="tok-kw">public event</span> <span class="tok-var">something</span>;
+<span class="tok-kw">global event</span> <span class="tok-var">something</span>;
+
+<span class="tok-brk">&lt;</span><span class="tok-fn">timer</span> <span class="tok-pip">|</span> <span class="tok-str">"1"</span><span class="tok-brk">&gt;</span>;
+<span class="tok-fn">timer.set</span><span class="tok-brk">[</span><span class="tok-var">name</span>: <span class="tok-str">"1"</span> <span class="tok-pip">|</span> <span class="tok-var">set</span>: <span class="tok-num">5s</span><span class="tok-brk">]</span>;
+<span class="tok-fn">timer.clear</span><span class="tok-brk">[</span><span class="tok-var">name</span>: <span class="tok-str">"1"</span><span class="tok-brk">]</span>;</code></pre>
+        </div>
+      </section>
+
+      <section class="doc-section" id="classes-program" data-level="intermediate">
+        <div class="section-header">
+          <h2>CLASSES &amp; PROGRAM INIT</h2>
+          <span class="level-badge badge-intermediate">INTERMEDIATE</span>
+        </div>
+        <p>
+          Define classes with <code>class Name[params, self] { ... }</code> using <code>_loadout_</code> for initialization and instance methods receiving <code>self</code>. Use <code>program initalize[] { ... }</code> for executable entry points and <code>pause[]</code> to pause execution.
+        </p>
+        <div class="example-box">
+          <div class="example-top">
+            <span class="example-title">Click Me to Rename | Code Block — class_and_program.ss</span>
+            <button class="copy-btn" onclick="copyCode(this)">COPY</button>
+          </div>
+          <pre><code><span class="tok-kw">program</span> <span class="tok-fn">initalize</span><span class="tok-brk">[]</span> {
+    <span class="tok-fn">write</span><span class="tok-brk">[</span><span class="tok-str">"hello world"</span><span class="tok-brk">]</span>;
+};
+
+<span class="tok-kw">class</span> <span class="tok-fn">fruits</span><span class="tok-brk">[</span><span class="tok-var">a</span>, <span class="tok-var">b</span>, <span class="tok-var">c</span>, <span class="tok-var">self</span><span class="tok-brk">]</span> {
+    <span class="tok-kw">define</span> <span class="tok-fn">_loadout_</span> {
+        <span class="tok-var">self</span>.<span class="tok-var">a</span> = <span class="tok-var">a</span>;
+        <span class="tok-var">self</span>.<span class="tok-var">b</span> = <span class="tok-var">b</span>;
+        <span class="tok-var">self</span>.<span class="tok-var">c</span> = <span class="tok-var">c</span>;
+    };
+    <span class="tok-kw">define</span> <span class="tok-fn">egg</span><span class="tok-brk">[</span><span class="tok-var">self</span><span class="tok-brk">]</span> {
+        <span class="tok-fn">write</span><span class="tok-brk">[</span><span class="tok-var">self</span>.<span class="tok-var">a</span><span class="tok-brk">]</span>;
+    };
+};
+
+<span class="tok-fn">pause</span><span class="tok-brk">[]</span>;</code></pre>
+        </div>
+      </section>
+
+      <!-- PROFESSIONAL -->
+      <section class="doc-section" id="nodefig-system" data-level="pro">
+        <div class="section-header">
+          <h2>NODEFIG VISUAL GRAPHS</h2>
+          <span class="level-badge badge-pro">PRO</span>
+        </div>
+        <p>
+          <code>NodeFig</code> defines node-based computation graphs with typed inputs/outputs, label wiring (such as <code>MathNode1.output</code>), and custom reusable NodeFigs (<code>public NodeFig define ...</code>). The design also outlines Blender-inspired math nodes, Visual Texture mode, soundwave nodes, and Blueprint-style MasterNodes managing scripts and NodeFigs together.
+        </p>
+        <div class="example-box">
+          <div class="example-top">
+            <span class="example-title">Node Group — nodefig_graph.ss</span>
+            <button class="copy-btn" onclick="copyCode(this)">COPY</button>
+          </div>
+          <pre><code><span class="tok-kw">NodeFig</span> <span class="tok-fn">CustomNode</span> <span class="tok-var">input</span><span class="tok-brk">[</span><span class="tok-var">a</span>, <span class="tok-var">b</span><span class="tok-brk">]</span> <span class="tok-var">output</span><span class="tok-brk">[</span><span class="tok-var">c</span><span class="tok-brk">]</span> {
+    <span class="tok-brk">[</span><span class="tok-fn">MathNode</span> <span class="tok-pip">|</span> <span class="tok-var">mode</span>: <span class="tok-str">"addition"</span> <span class="tok-pip">|</span> <span class="tok-var">input1</span>:<span class="tok-var">a</span>, <span class="tok-var">input2</span>:<span class="tok-var">b</span> <span class="tok-pip">|</span> <span class="tok-var">output</span> = <span class="tok-lbl">label</span><span class="tok-brk">[]</span> <span class="tok-pip">|</span> <span class="tok-brk">(</span><span class="tok-lbl">label</span>: <span class="tok-str">"MathNode1"</span><span class="tok-brk">)]</span>;
+    <span class="tok-brk">[</span><span class="tok-fn">MathNode</span> <span class="tok-pip">|</span> <span class="tok-var">mode</span>: <span class="tok-str">"multiply"</span> <span class="tok-pip">|</span> <span class="tok-var">input1</span>:<span class="tok-num">9</span>, <span class="tok-var">input2</span>:<span class="tok-lbl">MathNode1</span>.<span class="tok-var">output</span> <span class="tok-pip">|</span> <span class="tok-var">output</span> = <span class="tok-lbl">Answer</span> <span class="tok-pip">|</span> <span class="tok-brk">(</span><span class="tok-lbl">label</span>: <span class="tok-str">"MathNode2"</span><span class="tok-brk">)]</span>;
+    <span class="tok-brk">[</span><span class="tok-kw">var</span> <span class="tok-pip">|</span> <span class="tok-var">name</span>: <span class="tok-str">"something"</span> <span class="tok-pip">|</span> <span class="tok-var">type</span>; <span class="tok-fn">int</span> <span class="tok-pip">|</span> <span class="tok-brk">(</span><span class="tok-lbl">label</span>: <span class="tok-str">"Answer"</span><span class="tok-brk">)]</span>;
+    <span class="tok-brk">[</span><span class="tok-fn">CustomNode</span><span class="tok-brk">[</span><span class="tok-num">9</span>, <span class="tok-num">8</span><span class="tok-brk">]</span> <span class="tok-pip">|</span> <span class="tok-var">output</span>: <span class="tok-var">c</span> = <span class="tok-brk">[</span><span class="tok-lbl">Answer</span><span class="tok-brk">]]</span>;
+};
+
+<span class="tok-fn">write</span><span class="tok-brk">[</span><span class="tok-fn">CustomNode</span><span class="tok-brk">[</span><span class="tok-num">9</span>, <span class="tok-num">8</span><span class="tok-brk">]</span>.<span class="tok-var">output</span><span class="tok-brk">[</span><span class="tok-var">c</span><span class="tok-brk">]</span>;<span class="tok-brk">]</span>;
+
+<span class="tok-kw">public NodeFig define</span> <span class="tok-fn">CustomNode</span> {
+    <span class="tok-fn">CustomNode</span><span class="tok-brk">[]</span>{
+    <span class="tok-fn">Node</span><span class="tok-brk">[]</span> = <span class="tok-brk">[</span><span class="tok-fn">CustomNode</span> <span class="tok-pip">|</span><span class="tok-var">inputs</span><span class="tok-brk">[</span> <span class="tok-var">input1</span>, <span class="tok-var">input2</span><span class="tok-brk">]</span> <span class="tok-pip">|</span> <span class="tok-var">output</span> <span class="tok-pip">|</span> <span class="tok-brk">(</span><span class="tok-lbl">label</span>:<span class="tok-str">"CustomNode"</span><span class="tok-brk">)]</span>;
+        {
+        <span class="tok-kw">define</span> <span class="tok-fn">CustomNode</span><span class="tok-brk">[</span><span class="tok-var">input1</span>, <span class="tok-var">input2</span><span class="tok-brk">]</span> {
+                <span class="tok-var">output</span> = <span class="tok-brk">[</span><span class="tok-var">input1</span> + <span class="tok-var">input2</span><span class="tok-brk">]</span>;
+            };
+        };
+    };
+};</code></pre>
+        </div>
+        <div class="callout">
+          UI Node Port Palette: <strong>Output1</strong> (orange <code>#d4621f</code>) and <strong>Output2</strong> (muted slate <code>#8c92a4</code>) inside a <strong>Node Group</strong> panel.
+        </div>
+      </section>
+
+      <section class="doc-section" id="terminal-shells" data-level="pro">
+        <div class="section-header">
+          <h2>TERMINAL &amp; MULTI-SHELL CONTROL</h2>
+          <span class="level-badge badge-pro">PRO</span>
+        </div>
+        <p>
+          File operations (<code>file[mode:..., path:..., write:...]</code>) are also accessed via <code>terminal.file[...]</code>, alongside command execution (<code>terminal.command[...]</code>), process launching (<code>terminal.run[...]</code>), window size queries/updates, line inspection, and multi-shell management.
+        </p>
+        <div class="example-box">
+          <div class="example-top">
+            <span class="example-title">Click Me to Rename | Code Block — terminal_and_shells.ss</span>
+            <button class="copy-btn" onclick="copyCode(this)">COPY</button>
+          </div>
+          <pre><code><span class="tok-fn">file</span><span class="tok-brk">[</span><span class="tok-var">mode</span>:<span class="tok-str">"read"</span> <span class="tok-pip">|</span> <span class="tok-var">path</span>:<span class="tok-str">"c:/file.txt"</span> <span class="tok-pip">|</span> <span class="tok-var">raw</span>:<span class="tok-kw">True</span><span class="tok-brk">]</span>;
+<span class="tok-fn">file</span><span class="tok-brk">[</span><span class="tok-var">m</span>:<span class="tok-str">"w"</span> <span class="tok-pip">|</span> <span class="tok-var">p</span>:<span class="tok-str">"c:/file.txt"</span><span class="tok-brk">]</span>;
+<span class="tok-fn">file</span><span class="tok-brk">[</span><span class="tok-var">m</span>:<span class="tok-str">"w"</span> <span class="tok-pip">|</span> <span class="tok-var">p</span>:<span class="tok-str">"c:/file.txt"</span> <span class="tok-pip">|</span> <span class="tok-var">w</span>:<span class="tok-str">"hai :D"</span><span class="tok-brk">]</span>;
+
+<span class="tok-fn">terminal.file</span><span class="tok-brk">[</span><span class="tok-var">mode</span>: <span class="tok-str">"read"</span> <span class="tok-pip">|</span> <span class="tok-var">path</span>: <span class="tok-str">"c:/fake_file.txt"</span><span class="tok-brk">]</span>;
+<span class="tok-fn">terminal.command</span><span class="tok-brk">[</span><span class="tok-str">"echo hello"</span> <span class="tok-pip">|</span> <span class="tok-var">return_output</span>: <span class="tok-kw">True</span><span class="tok-brk">]</span>;
+<span class="tok-fn">terminal.run</span><span class="tok-brk">[</span><span class="tok-var">path</span>: <span class="tok-str">"c:/appl.exe"</span> <span class="tok-pip">|</span> <span class="tok-var">aruguments</span>: <span class="tok-str">""</span><span class="tok-brk">]</span>;
+
+<span class="tok-fn">terminal.get.WindowSize</span><span class="tok-brk">[]</span>;
+<span class="tok-fn">terminal.get.LineLength</span><span class="tok-brk">[</span><span class="tok-num">1</span><span class="tok-brk">]</span>;
+<span class="tok-fn">terminal.get.LineText</span><span class="tok-brk">[</span><span class="tok-num">1</span><span class="tok-brk">]</span>;
+<span class="tok-fn">terminal.set.WindowSize</span><span class="tok-brk">[</span><span class="tok-var">height</span>: <span class="tok-num">50px</span> <span class="tok-pip">|</span> <span class="tok-var">width</span>: <span class="tok-num">127px</span><span class="tok-brk">]</span>;
+
+<span class="tok-fn">terminal.get.current.shell</span><span class="tok-brk">[</span><span class="tok-num">1</span><span class="tok-brk">]</span>;
+<span class="tok-fn">terminal.run.shell</span><span class="tok-brk">[</span><span class="tok-num">2</span><span class="tok-brk">]</span>;
+<span class="tok-fn">terminal.close.current.shell</span><span class="tok-brk">[]</span>;
+<span class="tok-fn">terminal.get.close.shell</span><span class="tok-brk">[</span><span class="tok-num">1</span><span class="tok-brk">]</span>;
+<span class="tok-fn">terminal.get.output.shell</span><span class="tok-brk">[</span><span class="tok-num">1</span><span class="tok-brk">]</span>;
+<span class="tok-fn">terminal.command.shell</span><span class="tok-brk">[</span><span class="tok-var">shell</span>: <span class="tok-num">2</span> <span class="tok-pip">|</span> <span class="tok-str">"echo hello"</span><span class="tok-brk">]</span>;</code></pre>
+        </div>
+      </section>
+
+      <section class="doc-section" id="modules-brackets-api" data-level="pro">
+        <div class="section-header">
+          <h2>GET, CUSTOM BRACKETS &amp; LIVE API</h2>
+          <span class="level-badge badge-pro">PRO</span>
+        </div>
+        <p>
+          Load modules with <code>get "..."</code> or <code>get ... as ...</code>, define custom bracket syntax with <code>bracket make ...</code>, and connect to local or remote SpadeScript server processes using <code>api ... as "..."</code> and <code>api.current.passkey[...]</code>. Note that <code>api</code> requires its server process to remain active during compilation for live library updates and shared variables/data.
+        </p>
+        <div class="example-box">
+          <div class="example-top">
+            <span class="example-title">Click Me to Rename | Code Block — get_brackets_api.ss</span>
+            <button class="copy-btn" onclick="copyCode(this)">COPY</button>
+          </div>
+          <pre><code><span class="tok-kw">get</span> <span class="tok-str">"ss.math"</span>;
+
+<span class="tok-kw">bracket make</span> <span class="tok-fn">custom</span><span class="tok-brk">[]</span> {
+    <span class="tok-fn">custom</span><span class="tok-brk">[</span><span class="tok-var">a</span>, <span class="tok-var">b</span>, <span class="tok-var">c</span><span class="tok-brk">]</span> {
+        <span class="tok-cmt">// &lt;a&gt; &lt;b&gt; &lt;c&gt;</span>
+    }
+}
+
+<span class="tok-kw">api</span> <span class="tok-var">godot</span> <span class="tok-kw">as</span> <span class="tok-str">"GD"</span>;
+<span class="tok-kw">api</span> <span class="tok-num">192.168.0.1:3000</span> <span class="tok-kw">as</span> <span class="tok-str">"GD"</span>;
+<span class="tok-fn">write</span><span class="tok-brk">[</span><span class="tok-kw">api</span>.<span class="tok-var">GD</span>.<span class="tok-var">variable</span><span class="tok-brk">]</span>;
+<span class="tok-fn">api.current.passkey</span><span class="tok-brk">[</span><span class="tok-str">"password"</span><span class="tok-brk">]</span>;</code></pre>
+        </div>
+      </section>
+
+      <section class="doc-section" id="godot-ide-cache" data-level="pro">
+        <div class="section-header">
+          <h2>GODOT, HASHCODES &amp; SCRIPT CACHING</h2>
+          <span class="level-badge badge-pro">PRO</span>
+        </div>
+        <p>
+          Godot extensions can hook custom brackets and lifecycle callbacks (such as <code>_Ready[]</code> and <code>_Process[]</code>). IDE-generated <code>#</code> hashcode annotations store editor metadata (like block positions and labels) without affecting runtime execution, and <code>SpadeScript.load[...]</code> pre-caches scripts for faster startup.
+        </p>
+        <div class="example-box">
+          <div class="example-top">
+            <span class="example-title">Click Me to Rename | Code Block — godot_hashcodes_load.ss</span>
+            <button class="copy-btn" onclick="copyCode(this)">COPY</button>
+          </div>
+          <pre><code><span class="tok-var">godot</span>.<span class="tok-fn">_Ready</span><span class="tok-brk">[]</span> {
+    <span class="tok-var">godot</span>.<span class="tok-fn">print</span><span class="tok-brk">[</span><span class="tok-str">"hai"</span><span class="tok-brk">]</span>;
+};
+
+<span class="tok-cmt"># BigText.[size:25] SOME TEXT HERE</span>
+<span class="tok-cmt"># BlockCode[x:50, y:-27 | type: "If_Else_Bracket"]</span>
+<span class="tok-cmt"># CodeContainer[x:50, y:-26 | label: "meow"]</span>
+
+<span class="tok-kw">get</span> <span class="tok-var">godot.ss</span> <span class="tok-kw">as</span> <span class="tok-var">GD</span>;
+<span class="tok-var">GD</span>.<span class="tok-fn">_Process</span><span class="tok-brk">[]</span> {
+    <span class="tok-var">GD</span>.<span class="tok-fn">print</span><span class="tok-brk">[</span><span class="tok-str">"Meow"</span><span class="tok-brk">]</span>;
+    <span class="tok-kw">var</span> <span class="tok-var">thing</span><span class="tok-brk">[]</span> = <span class="tok-brk">[</span><span class="tok-var">GD</span>.<span class="tok-fn">GetNode</span><span class="tok-brk">[</span><span class="tok-var">name</span>:<span class="tok-str">"e"</span><span class="tok-pip">|</span><span class="tok-var">node</span>:<span class="tok-str">"Sprite2D"</span><span class="tok-brk">]]</span>;
+    <span class="tok-var">thing</span>.<span class="tok-fn">position</span><span class="tok-brk">[</span><span class="tok-fn">Vector2</span><span class="tok-brk">[</span><span class="tok-num">50</span>, <span class="tok-num">-50</span><span class="tok-brk">]]</span>;
+};
+
+<span class="tok-fn">SpadeScript.load</span><span class="tok-brk">[</span>...<span class="tok-brk">]</span>;</code></pre>
+        </div>
+      </section>
+
+      <section class="doc-section" id="full-index" data-level="pro">
+        <div class="section-header">
+          <h2>COMPLETE FUNCTION &amp; KEYWORD INDEX</h2>
+          <span class="level-badge badge-pro">PRO</span>
+        </div>
+        <table>
+          <thead>
+            <tr><th>CATEGORY</th><th>CONSTRUCTS &amp; FUNCTIONS</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Core &amp; Types</td><td><code>var</code>, <code>lock</code>, <code>cast</code>, <code>type</code>, <code>&lt;type of ...&gt;</code>, <code>str</code>, <code>int</code>, <code>float</code>, <code>list</code>, <code>dic</code>, <code>raw</code>, <code>null</code>, <code>write</code>, <code>.color</code></td></tr>
+            <tr><td>Control &amp; Loops</td><td><code>if</code>, <code>then</code>, <code>else if</code>, <code>else</code>, <code>while</code>, <code>loop</code>, <code>break</code>, <code>set</code>, <code>case</code>, <code>line</code>, <code>pause</code></td></tr>
+            <tr><td>Functions &amp; Scope</td><td><code>define</code>, <code>return</code>, <code>subfunction</code>, <code>&lt;subfunction&gt;</code>, <code>private</code>, <code>public</code>, <code>global</code>, <code>label</code>, <code>declare</code>, <code>program initalize</code></td></tr>
+            <tr><td>Collections &amp; Ops</td><td><code>.add</code>, <code>.append</code>, <code>.list</code>, <code>.list.add</code>, <code>.list.insert</code>, <code>.list.remove</code>, <code>.dic</code>, <code>.dic.add</code>, <code>.dic.remove</code>, <code>.dic.overwrite</code>, <code>.dic.order</code>, <code>.var.insert</code>, <code>.var.overwrite</code>, <code>&lt;find ... in ...&gt;</code>, <code>&lt;random...&gt;</code>, <code>&lt;separate ...&gt;</code>, <code>&lt;from ... to ...&gt;</code></td></tr>
+            <tr><td>Errors, Events &amp; Timers</td><td><code>attempt</code>, <code>handle</code>, <code>warn</code>, <code>error</code>, <code>event</code>, <code>&lt;timer | ...&gt;</code>, <code>timer.set</code>, <code>timer.clear</code>, <code>input</code>, <code>wait</code>, <code>seconds</code>, <code>&lt;key | ...&gt;</code>, <code>&lt;Mouse | ...&gt;</code></td></tr>
+            <tr><td>OOP, Nodes &amp; Systems</td><td><code>class</code>, <code>_loadout_</code>, <code>self</code>, <code>NodeFig</code>, <code>MathNode</code>, <code>file</code>, <code>terminal.file</code>, <code>terminal.command</code>, <code>terminal.run</code>, <code>terminal.get.*</code>, <code>terminal.set.*</code>, <code>terminal.*.shell</code>, <code>get</code>, <code>bracket make</code>, <code>api</code>, <code>api.current.passkey</code>, <code>SpadeScript.load</code></td></tr>
+          </tbody>
+        </table>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    (function () {
+      const searchInput = document.getElementById("searchInput");
+      const searchMeta = document.getElementById("searchMeta");
+      const emptySearch = document.getElementById("emptySearch");
+      const sections = Array.from(document.querySelectorAll("section.doc-section"));
+      const sideLinks = Array.from(document.querySelectorAll(".side-link"));
+      const groupTitles = Array.from(document.querySelectorAll(".side-group-title"));
+      const levelPills = Array.from(document.querySelectorAll(".nav-pill"));
+      const sidebar = document.getElementById("sidebar");
+      const menuToggle = document.getElementById("menuToggle");
+
+      let activeLevel = "all";
+
+      function applyFilters() {
+        const q = searchInput.value.trim().toLowerCase();
+        let visibleCount = 0;
+
+        sections.forEach((sec) => {
+          const matchesLevel = activeLevel === "all" || sec.dataset.level === activeLevel;
+          const matchesQuery = !q || sec.textContent.toLowerCase().includes(q);
+          const show = matchesLevel && matchesQuery;
+          sec.classList.toggle("hidden-item", !show);
+          if (show) visibleCount++;
+        });
+
+        sideLinks.forEach((link) => {
+          const hrefId = link.getAttribute("href").slice(1);
+          const targetSec = document.getElementById(hrefId);
+          const show = targetSec && !targetSec.classList.contains("hidden-item");
+          link.classList.toggle("hidden-item", !show);
+        });
+
+        groupTitles.forEach((title) => {
+          let next = title.nextElementSibling;
+          let anyVisible = false;
+          while (next && !next.classList.contains("side-group-title")) {
+            if (next.classList.contains("side-link") && !next.classList.contains("hidden-item")) {
+              anyVisible = true;
+              break;
+            }
+            next = next.nextElementSibling;
+          }
+          title.classList.toggle("hidden-item", !anyVisible);
+        });
+
+        emptySearch.classList.toggle("visible", visibleCount === 0);
+        searchMeta.textContent = (!q && activeLevel === "all")
+          ? "Showing all " + sections.length + " topics"
+          : "Showing " + visibleCount + " of " + sections.length + " topics";
+      }
+
+      searchInput.addEventListener("input", applyFilters);
+
+      levelPills.forEach((pill) => {
+        pill.addEventListener("click", () => {
+          levelPills.forEach((p) => p.classList.remove("active"));
+          pill.classList.add("active");
+          activeLevel = pill.dataset.level;
+          applyFilters();
+        });
+      });
+
+      menuToggle.addEventListener("click", () => {
+        sidebar.classList.toggle("open");
+      });
+
+      sideLinks.forEach((link) => {
+        link.addEventListener("click", () => {
+          sideLinks.forEach((l) => l.classList.remove("active"));
+          link.classList.add("active");
+          sidebar.classList.remove("open");
+        });
+      });
+
+      window.copyCode = function (btn) {
+        const pre = btn.closest(".example-box").querySelector("pre");
+        const text = pre ? pre.innerText : "";
+        navigator.clipboard.writeText(text).then(() => {
+          const prev = btn.textContent;
+          btn.textContent = "COPIED";
+          setTimeout(() => { btn.textContent = prev; }, 1200);
+        }).catch(() => {});
+      };
+
+      applyFilters();
+    })();
+  </script>
+</body>
+</html>

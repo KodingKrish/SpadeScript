@@ -3,3 +3,4 @@
 **/__pycache__/
 *.pyc
 /archive/build_artifacts/
+push_with_pat.sh
