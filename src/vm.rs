@@ -19,7 +19,216 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-const MAX_CALL_DEPTH: usize = 1024;
+const MAX_CALL_DEPTH: usize = 256;
+
+#[derive(Debug, Clone)]
+pub enum ListData {
+    Ints(Vec<i64>),
+    Mixed(Vec<Value>),
+}
+
+impl ListData {
+    pub fn from_values(items: Vec<Value>) -> Self {
+        if items.iter().all(|v| matches!(v, Value::Int(_))) {
+            let mut ints = Vec::with_capacity(items.len());
+            for v in items {
+                if let Value::Int(x) = v { ints.push(x); }
+            }
+            ListData::Ints(ints)
+        } else {
+            ListData::Mixed(items)
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self { ListData::Ints(v) => v.len(), ListData::Mixed(v) => v.len() }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn get_checked(&self, idx: i64) -> Result<Value, SpadeError> {
+        match self {
+            ListData::Ints(v) => {
+                if idx < 0 || (idx as usize) >= v.len() {
+                    return Err(SpadeError::runtime(format!("List index {idx} out of bounds")));
+                }
+                Ok(Value::Int(v[idx as usize]))
+            }
+            ListData::Mixed(v) => {
+                if idx < 0 || (idx as usize) >= v.len() {
+                    return Err(SpadeError::runtime(format!("List index {idx} out of bounds")));
+                }
+                Ok(v[idx as usize].clone())
+            }
+        }
+    }
+
+    #[inline]
+    pub fn set_checked(&mut self, idx: i64, val: Value) -> Result<(), SpadeError> {
+        match (self, val) {
+            (ListData::Ints(v), Value::Int(x)) => {
+                if idx < 0 || (idx as usize) >= v.len() {
+                    return Err(SpadeError::runtime(format!("List index {idx} out of bounds")));
+                }
+                v[idx as usize] = x;
+                Ok(())
+            }
+            (this @ ListData::Ints(_), non_int) => {
+                this.promote_to_mixed();
+                this.set_checked(idx, non_int)
+            }
+            (ListData::Mixed(v), val) => {
+                if idx < 0 || (idx as usize) >= v.len() {
+                    return Err(SpadeError::runtime(format!("List index {idx} out of bounds")));
+                }
+                v[idx as usize] = val;
+                Ok(())
+            }
+        }
+    }
+
+    #[inline]
+    pub fn push(&mut self, val: Value) {
+        match (self, val) {
+            (ListData::Ints(v), Value::Int(x)) => v.push(x),
+            (this @ ListData::Ints(_), non_int) => {
+                this.promote_to_mixed();
+                if let ListData::Mixed(v) = this { v.push(non_int); }
+            }
+            (ListData::Mixed(v), val) => v.push(val),
+        }
+    }
+
+    pub fn pop(&mut self) -> Option<Value> {
+        match self {
+            ListData::Ints(v) => v.pop().map(Value::Int),
+            ListData::Mixed(v) => v.pop(),
+        }
+    }
+
+    pub fn remove_checked(&mut self, idx: i64) -> Result<Value, SpadeError> {
+        match self {
+            ListData::Ints(v) => {
+                if idx < 0 || (idx as usize) >= v.len() {
+                    return Err(SpadeError::runtime("List remove out of bounds"));
+                }
+                Ok(Value::Int(v.remove(idx as usize)))
+            }
+            ListData::Mixed(v) => {
+                if idx < 0 || (idx as usize) >= v.len() {
+                    return Err(SpadeError::runtime("List remove out of bounds"));
+                }
+                Ok(v.remove(idx as usize))
+            }
+        }
+    }
+
+    pub fn clear(&mut self) {
+        match self {
+            ListData::Ints(v) => v.clear(),
+            ListData::Mixed(v) => v.clear(),
+        }
+    }
+
+    pub fn sort(&mut self) {
+        match self {
+            ListData::Ints(v) => v.sort_unstable(),
+            ListData::Mixed(v) => v.sort_by(cmp_values_for_sort),
+        }
+    }
+
+    pub fn find_pos_eq(&self, val: &Value) -> Option<usize> {
+        match self {
+            ListData::Ints(v) => v.iter().position(|&x| Value::Int(x).spade_eq(val)),
+            ListData::Mixed(v) => v.iter().position(|x| x.spade_eq(val)),
+        }
+    }
+
+    pub fn slice_cloned(&self, skip_n: usize, take_n: usize) -> Vec<Value> {
+        match self {
+            ListData::Ints(v) => v.iter().skip(skip_n).take(take_n).map(|&x| Value::Int(x)).collect(),
+            ListData::Mixed(v) => v.iter().skip(skip_n).take(take_n).cloned().collect(),
+        }
+    }
+
+    pub fn to_vec_cloned(&self) -> Vec<Value> {
+        match self {
+            ListData::Ints(v) => v.iter().map(|&x| Value::Int(x)).collect(),
+            ListData::Mixed(v) => v.clone(),
+        }
+    }
+
+    #[inline]
+    pub fn get_raw(&self, idx: usize) -> Value {
+        match self {
+            ListData::Ints(v) => Value::Int(v[idx]),
+            ListData::Mixed(v) => v[idx].clone(),
+        }
+    }
+
+    pub fn insert_at(&mut self, idx: usize, val: Value) {
+        match (self, val) {
+            (ListData::Ints(v), Value::Int(x)) => v.insert(idx, x),
+            (this @ ListData::Ints(_), non_int) => {
+                this.promote_to_mixed();
+                if let ListData::Mixed(v) = this { v.insert(idx, non_int); }
+            }
+            (ListData::Mixed(v), val) => v.insert(idx, val),
+        }
+    }
+
+    pub fn remove_raw(&mut self, idx: usize) -> Value {
+        match self {
+            ListData::Ints(v) => Value::Int(v.remove(idx)),
+            ListData::Mixed(v) => v.remove(idx),
+        }
+    }
+
+    pub fn remove_eq(&mut self, val: &Value) -> Option<Value> {
+        if let Some(pos) = self.find_pos_eq(val) {
+            Some(self.remove_raw(pos))
+        } else {
+            None
+        }
+    }
+
+    pub fn as_mixed_mut(&mut self) -> &mut Vec<Value> {
+        self.promote_to_mixed();
+        match self {
+            ListData::Mixed(v) => v,
+            ListData::Ints(_) => unreachable!(),
+        }
+    }
+
+    fn promote_to_mixed(&mut self) {
+        if let ListData::Ints(ints) = self {
+            let mixed: Vec<Value> = ints.iter().map(|&x| Value::Int(x)).collect();
+            *self = ListData::Mixed(mixed);
+        }
+    }
+}
+
+pub enum HostRef<'a, H: HostIo> {
+    Borrowed(&'a mut H),
+    Owned(H),
+}
+
+impl<'a, H: HostIo> HostRef<'a, H> {
+    #[inline]
+    pub fn get(&self) -> &H {
+        match self { HostRef::Borrowed(h) => h, HostRef::Owned(h) => h }
+    }
+    #[inline]
+    pub fn get_mut(&mut self) -> &mut H {
+        match self { HostRef::Borrowed(h) => h, HostRef::Owned(h) => h }
+    }
+}
+
 
 struct ShellEntry {
     child: Child,
@@ -36,7 +245,7 @@ struct ApiServerState {
 
 #[derive(Default)]
 struct GcHeap {
-    lists: Vec<Weak<RefCell<Vec<Value>>>>,
+    lists: Vec<Weak<RefCell<ListData>>>,
     dics: Vec<Weak<RefCell<Vec<(String, Value)>>>>,
     objects: Vec<Weak<RefCell<ObjectInstance>>>,
     namespaces: Vec<Weak<RefCell<NamespaceData>>>,
@@ -49,7 +258,7 @@ impl GcHeap {
         Self { lists: Vec::new(), dics: Vec::new(), objects: Vec::new(), namespaces: Vec::new(), alloc_since_gc: 0, threshold: 4096 }
     }
     fn alloc_list(&mut self, items: Vec<Value>) -> Value {
-        let rc = Rc::new(RefCell::new(items));
+        let rc = Rc::new(RefCell::new(ListData::from_values(items)));
         self.lists.push(Rc::downgrade(&rc));
         self.alloc_since_gc += 1;
         Value::List(rc)
@@ -79,7 +288,11 @@ fn mark_value(val: &Value, marked: &mut HashSet<usize>) {
     match val {
         Value::List(l) => {
             let ptr = Rc::as_ptr(l) as usize;
-            if marked.insert(ptr) { for item in l.borrow().iter() { mark_value(item, marked); } }
+            if marked.insert(ptr)
+                && let ListData::Mixed(items) = &*l.borrow()
+            {
+                for item in items.iter() { mark_value(item, marked); }
+            }
         }
         Value::Dic(d) => {
             let ptr = Rc::as_ptr(d) as usize;
@@ -131,7 +344,7 @@ impl SendValue {
             SendValue::Int(i) => Value::Int(i), SendValue::Float(f) => Value::Float(f),
             SendValue::Str(s) => Value::Str(Rc::new(s)), SendValue::Bool(b) => Value::Bool(b),
             SendValue::Null => Value::Null, SendValue::Raw(r) => Value::Raw(Rc::new(r)),
-            SendValue::List(v) => Value::List(Rc::new(RefCell::new(v.into_iter().map(SendValue::into_value).collect()))),
+            SendValue::List(v) => Value::List(Rc::new(RefCell::new(ListData::from_values(v.into_iter().map(SendValue::into_value).collect())))),
             SendValue::Dic(d) => Value::Dic(Rc::new(RefCell::new(d.into_iter().map(|(k, v)| (k, v.into_value())).collect()))),
             SendValue::Function(i) => Value::Function(i), SendValue::Class(i) => Value::Class(i),
             SendValue::Set(i) => Value::Set(i), SendValue::Event(i) => Value::Event(i),
@@ -145,7 +358,7 @@ pub type TaskHandle = Rc<RefCell<Option<JoinHandle<Result<SendValue, SpadeError>
 #[derive(Debug, Clone)]
 pub enum Value {
     Int(i64), Float(f64), Str(Rc<String>), Bool(bool), Null, Raw(Rc<Vec<u8>>),
-    List(Rc<RefCell<Vec<Value>>>), Dic(Rc<RefCell<Vec<(String, Value)>>>),
+    List(Rc<RefCell<ListData>>), Dic(Rc<RefCell<Vec<(String, Value)>>>),
     Object(Rc<RefCell<ObjectInstance>>), Namespace(Rc<RefCell<NamespaceData>>),
     Function(usize), Class(usize), Set(usize), Event(usize), Builtin(BuiltinKind),
     BoundMethod(Rc<(Value, MethodTarget)>), Task(TaskHandle), Range(i64, i64),
@@ -191,7 +404,10 @@ impl Value {
             Value::List(items) => {
                 let ptr = Rc::as_ptr(items) as usize;
                 if !vis.insert(ptr) { return "[...]".into(); }
-                let p: Vec<String> = items.borrow().iter().map(|v| match v { Value::Str(s) => format!("{:?}", s.as_str()), o => o.to_spade_string_vis(vis) }).collect();
+                let p: Vec<String> = match &*items.borrow() {
+                    ListData::Ints(v) => v.iter().map(|x| x.to_string()).collect(),
+                    ListData::Mixed(v) => v.iter().map(|val| match val { Value::Str(s) => format!("{:?}", s.as_str()), o => o.to_spade_string_vis(vis) }).collect(),
+                };
                 vis.remove(&ptr);
                 format!("[{}]", p.join(", "))
             }
@@ -231,8 +447,14 @@ impl Value {
                 let pair = (Rc::as_ptr(a) as usize, Rc::as_ptr(b) as usize);
                 if pair.0 == pair.1 { return true; }
                 if !vis.insert(pair) { return true; }
-                let (ab, bb) = (a.borrow(), b.borrow());
-                let eq = ab.len() == bb.len() && ab.iter().zip(bb.iter()).all(|(x, y)| x.spade_eq_vis(y, vis));
+                let eq = match (&*a.borrow(), &*b.borrow()) {
+                    (ListData::Ints(x), ListData::Ints(y)) => x == y,
+                    (ListData::Mixed(x), ListData::Mixed(y)) => x.len() == y.len() && x.iter().zip(y.iter()).all(|(l, r)| l.spade_eq_vis(r, vis)),
+                    (x, y) => x.len() == y.len() && (0..x.len()).all(|i| match (x.get_checked(i as i64), y.get_checked(i as i64)) {
+                        (Ok(lx), Ok(ly)) => lx.spade_eq_vis(&ly, vis),
+                        _ => false,
+                    }),
+                };
                 vis.remove(&pair);
                 eq
             }
@@ -263,7 +485,10 @@ impl Value {
             Value::List(l) => {
                 let ptr = Rc::as_ptr(l) as usize;
                 if !vis.insert(ptr) { return Err(SpadeError::runtime("Cannot send cyclic list across branch thread")); }
-                let out = l.borrow().iter().map(|v| v.to_send_vis(vis)).collect::<Result<Vec<_>, _>>()?;
+                let out = match &*l.borrow() {
+                    ListData::Ints(v) => v.iter().map(|&x| SendValue::Int(x)).collect(),
+                    ListData::Mixed(v) => v.iter().map(|x| x.to_send_vis(vis)).collect::<Result<Vec<_>, _>>()?,
+                };
                 vis.remove(&ptr);
                 SendValue::List(out)
             }
@@ -353,7 +578,7 @@ impl BlockScope {
 #[derive(Debug, Clone)] struct TryFrame { frame_depth: usize, scope_depth: usize, catch_ip: usize, err_var: String }
 
 pub struct Vm<'a, H: HostIo> {
-    module: Arc<CompiledModule>, host: &'a mut H, stack: Vec<Value>, local_stack: Vec<VarSlot>,
+    module: Arc<CompiledModule>, host: HostRef<'a, H>, stack: Vec<Value>, local_stack: Vec<VarSlot>,
     frames: Vec<CallFrame>, try_stack: Vec<TryFrame>, public_vars: HashMap<String, VarSlot>,
     global_vars: HashMap<String, VarSlot>, labels: HashMap<String, LabelEntry>,
     builtins: HashMap<String, BuiltinKind>, timers: HashMap<String, Instant>, timer_offsets: HashMap<String, f64>,
@@ -368,10 +593,45 @@ pub struct Vm<'a, H: HostIo> {
 
 impl<'a, H: HostIo> Vm<'a, H> {
     pub fn new(module: CompiledModule, host: &'a mut H, base_dir: Option<PathBuf>) -> Self {
-        Self::from_shared(Arc::new(module), host, base_dir, HashSet::new())
+        Self::from_shared(Arc::new(module), HostRef::Borrowed(host), base_dir, HashSet::new())
     }
 
-    fn from_shared(module: Arc<CompiledModule>, host: &'a mut H, base_dir: Option<PathBuf>, active_imports: HashSet<PathBuf>) -> Self {
+    pub fn new_owned(module: CompiledModule, host: H, base_dir: Option<PathBuf>) -> Vm<'static, H> {
+        Vm::from_shared(Arc::new(module), HostRef::Owned(host), base_dir, HashSet::new())
+    }
+
+    pub fn host_mut(&mut self) -> &mut H { self.host.get_mut() }
+
+    pub fn init_program(&mut self) -> Result<(), SpadeError> { self.run() }
+
+    pub fn call_by_name(&mut self, name: &str, args: Vec<Value>) -> Result<Value, SpadeError> {
+        let callee = self.resolve_var(name)?;
+        let target_depth = self.frames.len();
+        self.invoke_value(callee, args, Vec::new())?;
+        if self.frames.len() > target_depth {
+            self.run_until_depth(target_depth)?;
+        }
+        Ok(self.stack.pop().unwrap_or(Value::Null))
+    }
+
+    pub fn trigger_event(&mut self, name: &str) -> Result<(), SpadeError> {
+        let Value::Event(ev_idx) = self.resolve_var(name)? else {
+            return Err(SpadeError::runtime(format!("'{name}' is not an event")));
+        };
+        self.invoke_event(ev_idx)
+    }
+
+    pub fn set_global_value(&mut self, name: &str, value: Value) {
+        if let Some(slot) = self.public_vars.get_mut(name) { slot.value = value; return; }
+        if let Some(slot) = self.global_vars.get_mut(name) { slot.value = value; return; }
+        self.public_vars.insert(name.to_string(), VarSlot { value, locked: false, visibility: Visibility::Public, forced_type: None });
+    }
+
+    pub fn get_global_value(&self, name: &str) -> Option<Value> {
+        self.public_vars.get(name).or_else(|| self.global_vars.get(name)).map(|s| s.value.clone())
+    }
+
+    fn from_shared(module: Arc<CompiledModule>, host: HostRef<'a, H>, base_dir: Option<PathBuf>, active_imports: HashSet<PathBuf>) -> Self {
         Self {
             module, host, stack: Vec::with_capacity(256), local_stack: Vec::with_capacity(256),
             frames: Vec::with_capacity(64), try_stack: Vec::new(), public_vars: HashMap::new(),
@@ -401,7 +661,7 @@ impl<'a, H: HostIo> Vm<'a, H> {
     }
 
     fn record_output(&mut self, text: &str) {
-        self.host.write_line(text);
+        self.host.get_mut().write_line(text);
         for line in text.split('\n') { self.terminal_lines.push(line.to_string()); }
     }
 
@@ -439,7 +699,7 @@ impl<'a, H: HostIo> Vm<'a, H> {
         let dead_nss: Vec<_> = self.gc.namespaces.iter().filter_map(|w| w.upgrade()).filter(|rc| !marked.contains(&(Rc::as_ptr(rc) as usize))).collect();
 
         let broken = dead_lists.len() + dead_dics.len() + dead_objs.len() + dead_nss.len();
-        for rc in dead_lists { let d = std::mem::take(&mut *rc.borrow_mut()); drop(d); }
+        for rc in dead_lists { let d = std::mem::replace(&mut *rc.borrow_mut(), ListData::Ints(Vec::new())); drop(d); }
         for rc in dead_dics { let d = std::mem::take(&mut *rc.borrow_mut()); drop(d); }
         for rc in dead_objs { let d = std::mem::take(&mut rc.borrow_mut().fields); drop(d); }
         for rc in dead_nss { let d = std::mem::take(&mut rc.borrow_mut().members); drop(d); }
@@ -564,11 +824,8 @@ impl<'a, H: HostIo> Vm<'a, H> {
                                 let a = &self.local_stack[lbase + *arr_slot].value;
                                 let b = &self.local_stack[lbase + *idx_slot].value;
                                 if let (Value::List(list), Value::Int(idx)) = (a, b) {
-                                    let l = list.borrow();
-                                    if *idx < 0 || (*idx as usize) >= l.len() {
-                                        return Err(SpadeError::runtime(format!("List index {idx} out of bounds")));
-                                    }
-                                    self.stack.push(l[*idx as usize].clone());
+                                    let val = list.borrow().get_checked(*idx)?;
+                                    self.stack.push(val);
                                     None
                                 } else { Some((a.clone(), b.clone())) }
                             };
@@ -590,11 +847,8 @@ impl<'a, H: HostIo> Vm<'a, H> {
                                 let b = &self.local_stack[lbase + *idx_slot].value;
                                 if let (Value::List(list), Value::Int(base_idx)) = (a, b) {
                                     let idx = base_idx.checked_add(*delta).ok_or_else(|| SpadeError::runtime("Integer overflow"))?;
-                                    let l = list.borrow();
-                                    if idx < 0 || (idx as usize) >= l.len() {
-                                        return Err(SpadeError::runtime(format!("List index {idx} out of bounds")));
-                                    }
-                                    self.stack.push(l[idx as usize].clone());
+                                    let val = list.borrow().get_checked(idx)?;
+                                    self.stack.push(val);
                                     None
                                 } else { Some((a.clone(), b.clone())) }
                             };
@@ -619,11 +873,7 @@ impl<'a, H: HostIo> Vm<'a, H> {
                             match (a, b) {
                                 (Value::List(list), Value::Int(base_idx)) => {
                                     let idx = base_idx.checked_add(*delta).ok_or_else(|| SpadeError::runtime("Integer overflow"))?;
-                                    let mut l = list.borrow_mut();
-                                    if idx < 0 || (idx as usize) >= l.len() {
-                                        return Err(SpadeError::runtime(format!("List index {idx} out of bounds")));
-                                    }
-                                    l[idx as usize] = val;
+                                    list.borrow_mut().set_checked(idx, val)?;
                                 }
                                 (Value::Dic(dic), key) => {
                                     let dic_rc = Rc::clone(dic);
@@ -676,9 +926,7 @@ impl<'a, H: HostIo> Vm<'a, H> {
                             let val = self.pop_val()?; let idx = self.pop_val()?; let obj = self.pop_val()?;
                             match (obj, idx) {
                                 (Value::List(list), Value::Int(i)) => {
-                                    let mut l = list.borrow_mut();
-                                    if i < 0 || (i as usize) >= l.len() { return Err(SpadeError::runtime(format!("List index {i} out of bounds"))); }
-                                    l[i as usize] = val;
+                                    list.borrow_mut().set_checked(i, val)?;
                                 }
                                 (Value::Dic(dic), key) => {
                                     let ks = key.to_spade_string(); let mut d = dic.borrow_mut();
@@ -750,11 +998,8 @@ impl<'a, H: HostIo> Vm<'a, H> {
                             let callee = self.pop_val()?;
                             match (callee, a0) {
                                 (Value::List(list), Value::Int(idx)) => {
-                                    let l = list.borrow();
-                                    if idx < 0 || (idx as usize) >= l.len() {
-                                        return Err(SpadeError::runtime(format!("List index {idx} out of bounds")));
-                                    }
-                                    self.stack.push(l[idx as usize].clone());
+                                    let val = list.borrow().get_checked(idx)?;
+                                    self.stack.push(val);
                                 }
                                 (Value::Function(fn_idx), arg0) => {
                                     self.frames[frame_idx].ip = ip;
@@ -1044,8 +1289,8 @@ impl<'a, H: HostIo> Vm<'a, H> {
                 }
                 self.stack.push(Value::Null);
             }
-            OpCode::KeyQuery(query) => { let key = self.pop_val()?.to_spade_string(); let r = self.host.query_key(&key, query); self.stack.push(Value::Bool(r)); }
-            OpCode::MouseQuery(axis) => { let v = self.host.query_mouse(axis); self.stack.push(Value::Int(v)); }
+            OpCode::KeyQuery(query) => { let key = self.pop_val()?.to_spade_string(); let r = self.host.get().query_key(&key, query); self.stack.push(Value::Bool(r)); }
+            OpCode::MouseQuery(axis) => { let v = self.host.get().query_mouse(axis); self.stack.push(Value::Int(v)); }
             OpCode::SubfunctionName => {
                 let sf = self.resolve_var("subfunction").unwrap_or(Value::Null);
                 self.stack.push(sf);
@@ -1089,7 +1334,7 @@ impl<'a, H: HostIo> Vm<'a, H> {
                         let ns = other.to_spade_string();
                         s.find(&ns).map(|bidx| s[..bidx].chars().count() as i64 + 1).unwrap_or(-1)
                     }
-                    (Value::List(l), val) => l.borrow().iter().position(|x| x.spade_eq(val)).map(|i| i as i64 + 1).unwrap_or(-1),
+                    (Value::List(l), val) => l.borrow().find_pos_eq(val).map(|i| i as i64 + 1).unwrap_or(-1),
                     (other, _) => return Err(SpadeError::runtime(format!("Cannot use 'find ... in' on {}", other.type_name()))),
                 };
                 self.stack.push(Value::Int(pos));
@@ -1105,7 +1350,7 @@ impl<'a, H: HostIo> Vm<'a, H> {
                         self.stack.push(Value::Str(Rc::new(sub)));
                     }
                     Value::List(l) => {
-                        let slice: Vec<Value> = l.borrow().iter().skip((start - 1) as usize).take((end - start + 1) as usize).cloned().collect();
+                        let slice: Vec<Value> = l.borrow().slice_cloned((start - 1) as usize, (end - start + 1) as usize);
                         self.stack.push(self.gc.alloc_list(slice));
                     }
                     other => return Err(SpadeError::runtime(format!("Cannot separate {}", other.type_name()))),
@@ -1171,11 +1416,11 @@ impl<'a, H: HostIo> Vm<'a, H> {
                         let mut vec = l.borrow_mut();
                         let s0 = ((start - 1) as usize).min(vec.len());
                         let e0 = (end as usize).min(vec.len());
-                        vec.splice(s0..e0, std::iter::once(new_v));
+                        vec.as_mixed_mut().splice(s0..e0, std::iter::once(new_v));
                     }
                     (Value::List(l), old) => {
                         let mut vec = l.borrow_mut();
-                        if let Some(pos) = vec.iter().position(|x| x.spade_eq(&old)) { vec[pos] = new_v; }
+                        { let m = vec.as_mixed_mut(); if let Some(pos) = m.iter().position(|x| x.spade_eq(&old)) { m[pos] = new_v; } }
                     }
                     (other, _) => return Err(SpadeError::runtime(format!("var.overwrite not supported on {}", other.type_name()))),
                 }
@@ -1197,8 +1442,9 @@ impl<'a, H: HostIo> Vm<'a, H> {
                 } else {
                     self.jump_counts.insert(*site_id, count + 1);
                     if let Some(sp) = chunk.source_map.iter()
-                        .find(|sp| sp.line > target_line || (sp.line == target_line && sp.col >= target_col))
-                        .or_else(|| chunk.source_map.iter().find(|sp| sp.line >= target_line))
+                        .filter(|sp| sp.line > target_line || (sp.line == target_line && sp.col >= target_col))
+                        .min_by_key(|sp| (sp.line, sp.col, sp.ip))
+                        .or_else(|| chunk.source_map.iter().filter(|sp| sp.line >= target_line).min_by_key(|sp| (sp.line, sp.col, sp.ip)))
                     {
                         let target_ip = sp.ip;
                         let cur_depth = self.frames.len();
@@ -1479,9 +1725,9 @@ impl<'a, H: HostIo> Vm<'a, H> {
             },
             Value::List(list) => {
                 if pos_args.len() != 1 { return Err(SpadeError::runtime("List index expects 1 int")); }
-                let idx = as_int(&pos_args[0])?; let l = list.borrow();
-                if idx < 0 || (idx as usize) >= l.len() { return Err(SpadeError::runtime(format!("List index {idx} out of bounds"))); }
-                self.stack.push(l[idx as usize].clone()); Ok(())
+                let idx = as_int(&pos_args[0])?;
+                let val = list.borrow().get_checked(idx)?;
+                self.stack.push(val); Ok(())
             }
             Value::Dic(dic) => {
                 if pos_args.len() != 1 { return Err(SpadeError::runtime("Dic lookup expects 1 key")); }
@@ -1649,7 +1895,7 @@ impl<'a, H: HostIo> Vm<'a, H> {
 
         let handle = thread::spawn(move || -> Result<SendValue, SpadeError> {
             let mut host = WorkerHostIo;
-            let mut wvm = Vm::from_shared(shared_mod, &mut host, base_dir, HashSet::new());
+            let mut wvm = Vm::from_shared(shared_mod, HostRef::Borrowed(&mut host), base_dir, HashSet::new());
             for (k, sv, locked, ft) in pub_snap {
                 wvm.public_vars.insert(k, VarSlot { value: sv.into_value(), locked, visibility: Visibility::Public, forced_type: ft });
             }
@@ -1813,8 +2059,8 @@ impl<'a, H: HostIo> Vm<'a, H> {
                 Err(SpadeError::runtime(text))
             }
             BuiltinKind::Color => Ok(Value::Null),
-            BuiltinKind::Input => Ok(Value::Str(Rc::new(self.host.read_line(&args.first().map(|v| v.to_spade_string()).unwrap_or_default())?))),
-            BuiltinKind::Pause => { self.host.pause(); Ok(Value::Null) }
+            BuiltinKind::Input => Ok(Value::Str(Rc::new(self.host.get_mut().read_line(&args.first().map(|v| v.to_spade_string()).unwrap_or_default())?))),
+            BuiltinKind::Pause => { self.host.get_mut().pause(); Ok(Value::Null) }
             BuiltinKind::Seconds => Ok(Value::Float(args.first().map(as_float).transpose()?.unwrap_or(0.0))),
             BuiltinKind::Wait => {
                 let secs = args.first().map(as_float).transpose()?.unwrap_or(0.0);
@@ -1974,7 +2220,10 @@ impl<'a, H: HostIo> Vm<'a, H> {
             BuiltinKind::Cores => Ok(Value::Int(thread::available_parallelism().map(|n| n.get() as i64).unwrap_or(1))),
             BuiltinKind::ListAdd => {
                 let Some(Value::List(list)) = receiver else { return Err(SpadeError::runtime("Expected list")); };
-                for item in args { list.borrow_mut().push(item); }
+                {
+                    let mut l = list.borrow_mut();
+                    for item in args { l.push(item); }
+                }
                 Ok(Value::List(list))
             }
             BuiltinKind::List1BasedGet => {
@@ -1984,10 +2233,10 @@ impl<'a, H: HostIo> Vm<'a, H> {
                 match arg {
                     Value::Int(i) => {
                         if *i < 1 || (*i as usize) > l.len() { return Err(SpadeError::runtime(format!("1-based list index {i} out of bounds"))); }
-                        Ok(l[(*i - 1) as usize].clone())
+                        Ok(l.get_raw((*i - 1) as usize))
                     }
                     other => {
-                        let idx = l.iter().position(|x| x.spade_eq(other)).map(|p| p as i64 + 1).unwrap_or(-1);
+                        let idx = l.find_pos_eq(other).map(|p| p as i64 + 1).unwrap_or(-1);
                         Ok(Value::Int(idx))
                     }
                 }
@@ -2000,7 +2249,7 @@ impl<'a, H: HostIo> Vm<'a, H> {
                 if let Some(at_v) = nmap.remove("at") {
                     let at = as_int(&at_v)?;
                     let idx0 = if at <= 1 { 0 } else if (at as usize - 1) >= l.len() { l.len() } else { (at - 1) as usize };
-                    l.insert(idx0, item);
+                    l.insert_at(idx0, item);
                 } else {
                     l.push(item);
                 }
@@ -2013,10 +2262,10 @@ impl<'a, H: HostIo> Vm<'a, H> {
                 match arg {
                     Value::Int(i) => {
                         if i < 1 || (i as usize) > l.len() { return Err(SpadeError::runtime(format!("1-based remove index {i} out of bounds"))); }
-                        Ok(l.remove((i - 1) as usize))
+                        Ok(l.remove_raw((i - 1) as usize))
                     }
                     other => {
-                        if let Some(pos) = l.iter().position(|x| x.spade_eq(&other)) { Ok(l.remove(pos)) } else { Ok(Value::Null) }
+                        Ok(l.remove_eq(&other).unwrap_or(Value::Null))
                     }
                 }
             }
@@ -2027,9 +2276,7 @@ impl<'a, H: HostIo> Vm<'a, H> {
             BuiltinKind::ListRemove => {
                 let Some(Value::List(list)) = receiver else { return Err(SpadeError::runtime("Expected list")); };
                 let idx = args.first().map(as_int).transpose()?.unwrap_or(0);
-                let mut l = list.borrow_mut();
-                if idx < 0 || (idx as usize) >= l.len() { return Err(SpadeError::runtime("List remove out of bounds")); }
-                Ok(l.remove(idx as usize))
+                list.borrow_mut().remove_checked(idx)
             }
             BuiltinKind::ListClear => {
                 let Some(Value::List(list)) = receiver else { return Err(SpadeError::runtime("Expected list")); };
@@ -2037,12 +2284,12 @@ impl<'a, H: HostIo> Vm<'a, H> {
             }
             BuiltinKind::ListSort => {
                 let Some(Value::List(list)) = receiver else { return Err(SpadeError::runtime("Expected list")); };
-                list.borrow_mut().sort_by(cmp_values_for_sort);
+                list.borrow_mut().sort();
                 Ok(Value::List(list))
             }
             BuiltinKind::DicKeys => {
                 let Some(Value::Dic(dic)) = receiver else { return Err(SpadeError::runtime("Expected dic")); };
-                Ok(Value::List(Rc::new(RefCell::new(dic.borrow().iter().map(|(k, _)| Value::Str(Rc::new(k.clone()))).collect()))))
+                Ok(Value::List(Rc::new(RefCell::new(ListData::Mixed(dic.borrow().iter().map(|(k, _)| Value::Str(Rc::new(k.clone()))).collect())))))
             }
             BuiltinKind::DicHas => {
                 let Some(Value::Dic(dic)) = receiver else { return Err(SpadeError::runtime("Expected dic")); };
@@ -2116,7 +2363,7 @@ impl<'a, H: HostIo> Vm<'a, H> {
                 for a in &args {
                     match a {
                         Value::List(l) => {
-                            for item in l.borrow().iter() {
+                            for item in l.borrow().to_vec_cloned() {
                                 targets.push(item.to_spade_string());
                             }
                         }
@@ -2173,7 +2420,7 @@ impl<'a, H: HostIo> Vm<'a, H> {
             BuiltinKind::GodotGetNode => {
                 let mut nmap: HashMap<String, Value> = named.into_iter().collect();
                 let name = nmap.remove("name").or_else(|| args.first().cloned()).map(|v| v.to_spade_string()).unwrap_or_else(|| "Node".into());
-                let pos = Rc::new(RefCell::new(vec![Value::Int(0), Value::Int(0)]));
+                let pos = Rc::new(RefCell::new(ListData::from_values(vec![Value::Int(0), Value::Int(0)])));
                 let pos_fn = Rc::new(RefCell::new(NamespaceData {
                     members: HashMap::new(),
                     callable_func: None,
@@ -2207,7 +2454,7 @@ impl<'a, H: HostIo> Vm<'a, H> {
             BuiltinKind::StrSplit => {
                 let s = args.first().map(|v| v.to_spade_string()).unwrap_or_default();
                 let sep = args.get(1).map(|v| v.to_spade_string()).unwrap_or_else(|| " ".to_string());
-                Ok(Value::List(Rc::new(RefCell::new(s.split(&sep).map(|p| Value::Str(Rc::new(p.to_string()))).collect()))))
+                Ok(Value::List(Rc::new(RefCell::new(ListData::Mixed(s.split(&sep).map(|p| Value::Str(Rc::new(p.to_string()))).collect())))))
             }
         }
     }
@@ -2309,7 +2556,7 @@ impl<'a, H: HostIo> Vm<'a, H> {
             let src = fs::read_to_string(&path).map_err(|e| SpadeError::runtime(format!("Failed to read module '{module_name}': {e}")))?;
             let program = Parser::new(Lexer::new(&src).tokenize()?).parse_program()?;
             let imported_mod = Compiler::new().compile(&program)?;
-            let mut sub_vm = Vm::from_shared(Arc::new(imported_mod), self.host, path.parent().map(|p| p.to_path_buf()), next_imports);
+            let mut sub_vm = Vm::from_shared(Arc::new(imported_mod), HostRef::Borrowed(self.host.get_mut()), path.parent().map(|p| p.to_path_buf()), next_imports);
             sub_vm.run()?;
 
             let fn_off = self.module.functions.len();
@@ -2485,7 +2732,9 @@ fn rebase_value(val: &mut Value, fn_off: usize, cls_off: usize, set_off: usize, 
             let mut b = inst.borrow_mut(); b.class_idx += cls_off;
             for v in b.fields.values_mut() { rebase_value(v, fn_off, cls_off, set_off, ev_off); }
         }
-        Value::List(l) => for v in l.borrow_mut().iter_mut() { rebase_value(v, fn_off, cls_off, set_off, ev_off); },
+        Value::List(l) => if let ListData::Mixed(items) = &mut *l.borrow_mut() {
+            for v in items.iter_mut() { rebase_value(v, fn_off, cls_off, set_off, ev_off); }
+        },
         Value::Dic(d) => for (_, v) in d.borrow_mut().iter_mut() { rebase_value(v, fn_off, cls_off, set_off, ev_off); },
         Value::Namespace(ns) => {
             let mut n = ns.borrow_mut();
@@ -2535,8 +2784,8 @@ fn cast_value(val: Value, target: ValueType) -> Result<Value, SpadeError> {
         ValueType::Null => Value::Null,
         ValueType::List => match val {
             Value::List(l) => Value::List(l),
-            Value::Str(s) => Value::List(Rc::new(RefCell::new(s.chars().map(|c| Value::Str(Rc::new(c.to_string()))).collect()))),
-            o => Value::List(Rc::new(RefCell::new(vec![o]))),
+            Value::Str(s) => Value::List(Rc::new(RefCell::new(ListData::Mixed(s.chars().map(|c| Value::Str(Rc::new(c.to_string()))).collect())))),
+            o => Value::List(Rc::new(RefCell::new(ListData::from_values(vec![o])))),
         },
         ValueType::Dic => match val { Value::Dic(d) => Value::Dic(d), o => return Err(SpadeError::runtime(format!("Cannot cast {} to dic", o.type_name()))) },
     })

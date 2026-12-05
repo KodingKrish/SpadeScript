@@ -188,3 +188,152 @@ fn test_aot_native_build_and_run() {
     assert_eq!(lines, vec!["[1, 2, 5, 9]", "55"]);
     let _ = fs::remove_dir_all(&tmp);
 }
+#[test]
+fn test_function_hoisting_order_independent() {
+    let src = r#"
+        // Call functions, classes, sets, and events BEFORE their definitions
+        mango[];
+        write[is_even[6]];
+        write[is_odd[5]];
+
+        var b = [HoistedBox[21]];
+        write[b.dbl[]];
+        hoisted_set[2];
+        run_event[hoisted_ev];
+
+        define mango[] {
+            write["hello world"];
+        };
+
+        define is_even[n] {
+            if[n = 0] then { return[True]; };
+            return[is_odd[n - 1]];
+        };
+
+        define is_odd[n] {
+            if[n = 0] then { return[False]; };
+            return[is_even[n - 1]];
+        };
+
+        class HoistedBox[v, self] {
+            define _loadout_ { self.v = v };
+            define dbl[self] { return[self.v * 2] };
+        };
+
+        set["hoisted_set"] {
+            case[2] { write["set_ok"]; };
+        };
+
+        event hoisted_ev {
+            write["ev_ok"];
+        };
+
+        program initalize[] {
+            nested_bottom[];
+            define nested_bottom[] {
+                write["nested_ok"];
+            };
+        };
+    "#;
+    let host = run_source_captured(src, vec![], None).expect("hoisting test failed");
+    assert_eq!(
+        host.output,
+        vec!["hello world", "True", "True", "42", "set_ok", "ev_ok", "nested_ok"]
+    );
+}
+#[test]
+fn test_ffi_persistent_vm_and_typed_lists() {
+    use std::ffi::{CStr, CString, c_void};
+    use std::os::raw::c_char;
+
+    extern "C" fn capture_write(ud: *mut c_void, text: *const c_char) {
+        let vec = unsafe { &mut *(ud as *mut Vec<String>) };
+        let s = unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned();
+        vec.push(s);
+    }
+
+    let src = CString::new(r#"
+        public var pos_x[float] = [0.0];
+        public var tick_count[int] = [0];
+        public var items[list] = [9, 3, 7, 1];
+        items.sort[];
+
+        define on_process[dt] {
+            pos_x = pos_x + 10.0 * dt;
+            tick_count = tick_count + 1;
+        };
+
+        event ping {
+            write[items];
+            items.add["promoted"];
+            write[items[4]];
+        };
+    "#).unwrap();
+
+    let mut out_lines: Vec<String> = Vec::new();
+    let vm = spadescript::ffi::ss_vm_new_from_source(src.as_ptr(), std::ptr::null());
+    assert!(!vm.is_null());
+
+    spadescript::ffi::ss_vm_set_callbacks(
+        vm,
+        spadescript::ffi::SpadeHostCallbacks {
+            user_data: (&mut out_lines as *mut Vec<String>) as *mut c_void,
+            write_line: Some(capture_write),
+            query_key: None,
+            query_mouse: None,
+        },
+    );
+    assert_eq!(spadescript::ffi::ss_vm_run_init(vm), 0);
+
+    let proc_fn = CString::new("on_process").unwrap();
+    for _ in 0..60 {
+        assert_eq!(spadescript::ffi::ss_vm_call_f64(vm, proc_fn.as_ptr(), 0.5), 0);
+    }
+
+    let gx = CString::new("pos_x").unwrap();
+    let gt = CString::new("tick_count").unwrap();
+    assert!((spadescript::ffi::ss_vm_get_global_f64(vm, gx.as_ptr(), -1.0) - 300.0).abs() < 1e-6);
+    assert_eq!(spadescript::ffi::ss_vm_get_global_i64(vm, gt.as_ptr(), -1), 60);
+
+    let ev = CString::new("ping").unwrap();
+    assert_eq!(spadescript::ffi::ss_vm_fire_event(vm, ev.as_ptr()), 0);
+    assert_eq!(out_lines, vec!["[1, 3, 7, 9]", "promoted"]);
+
+    spadescript::ffi::ss_vm_free(vm);
+}
+
+#[test]
+fn test_aot_unboxed_and_arena() {
+    let tmp = std::env::temp_dir().join(format!("ss_aot_arena_{}", std::process::id()));
+    let _ = fs::create_dir_all(&tmp);
+    let ss_path = tmp.join("tick.ss");
+    let bin_path = tmp.join(if cfg!(windows) { "tick.exe" } else { "tick" });
+    let src = r#"
+        define sum_loop[n] {
+            var i = [0];
+            var acc = [0];
+            while[i < n] then {
+                acc = acc + i;
+                i = i + 1;
+            };
+            return[acc];
+        };
+        program initalize[] {
+            var k = [0];
+            while[k < 500] then {
+                var tmp = [f"frame_f(k)"];
+                if[k = 499] then { write[tmp]; };
+                k = k + 1;
+            };
+            gc[];
+            write[sum_loop[101]];
+        };
+    "#;
+    fs::write(&ss_path, src).unwrap();
+    spadescript::codegen_c::build_native_executable(&ss_path, &bin_path).expect("AOT build failed");
+    let out = std::process::Command::new(&bin_path).output().expect("native run failed");
+    assert!(out.status.success());
+    let lines: Vec<&str> = std::str::from_utf8(&out.stdout).unwrap().lines().collect();
+    assert_eq!(lines, vec!["frame_499", "5050"]);
+    let _ = fs::remove_dir_all(&tmp);
+}

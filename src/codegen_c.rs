@@ -19,9 +19,11 @@ const C_RUNTIME_PREAMBLE: &str = r#"
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
 #ifdef __TINYC__
 #define __builtin_expect(x, v) (x)
 #endif
+
 #ifdef _WIN32
 #include <windows.h>
 static double ss_now_sec(void) {
@@ -38,6 +40,43 @@ static double ss_now_sec(void) {
 }
 #endif
 
+// Per-frame / scratch bump arena for strings & short-lived temporaries
+#define SS_ARENA_CHUNK (1024 * 1024)
+typedef struct SSArenaChunk {
+    struct SSArenaChunk *next;
+    size_t used;
+    size_t cap;
+    uint8_t data[];
+} SSArenaChunk;
+
+static SSArenaChunk *ss_arena_head = NULL;
+static SSArenaChunk *ss_arena_cur = NULL;
+
+static void *ss_arena_alloc(size_t sz) {
+    sz = (sz + 7) & ~(size_t)7;
+    if (!ss_arena_cur || ss_arena_cur->used + sz > ss_arena_cur->cap) {
+        if (ss_arena_cur && ss_arena_cur->next && ss_arena_cur->next->cap >= sz) {
+            ss_arena_cur = ss_arena_cur->next;
+            ss_arena_cur->used = 0;
+        } else {
+            size_t cap = sz > SS_ARENA_CHUNK ? sz : SS_ARENA_CHUNK;
+            SSArenaChunk *c = (SSArenaChunk *)malloc(sizeof(SSArenaChunk) + cap);
+            c->next = NULL; c->used = 0; c->cap = cap;
+            if (ss_arena_cur) { c->next = ss_arena_cur->next; ss_arena_cur->next = c; }
+            else { ss_arena_head = c; }
+            ss_arena_cur = c;
+        }
+    }
+    void *ptr = ss_arena_cur->data + ss_arena_cur->used;
+    ss_arena_cur->used += sz;
+    return ptr;
+}
+
+static void ss_arena_reset(void) {
+    for (SSArenaChunk *c = ss_arena_head; c; c = c->next) c->used = 0;
+    ss_arena_cur = ss_arena_head;
+}
+
 typedef enum {
     SS_NULL = 0, SS_INT, SS_FLOAT, SS_BOOL, SS_STR, SS_RAW, SS_LIST, SS_DIC, SS_OBJ
 } SSTag;
@@ -50,6 +89,7 @@ typedef struct SSRaw SSRaw;
 
 struct SSVal {
     uint8_t tag;
+    size_t str_len;
     union {
         int64_t i;
         double f;
@@ -68,70 +108,42 @@ struct SSDic { char **keys; SSVal *vals; size_t len; size_t cap; };
 struct SSObj { int class_id; SSDic *fields; };
 
 static jmp_buf ss_try_stack[256];
+static int ss_try_depth_save[256];
 static int ss_try_top = 0;
+static int ss_call_depth = 0;
+#define SS_MAX_CALL_DEPTH 256
 static char ss_last_err_msg[1024] = {0};
 
-static int ss_call_depth = 0;
-#define SS_MAX_CALL_DEPTH 65536
-
 static void ss_throw(const char *msg) {
-    ss_call_depth = 0;
     snprintf(ss_last_err_msg, sizeof(ss_last_err_msg), "%s", msg ? msg : "RuntimeError");
     if (ss_try_top > 0) {
-        longjmp(ss_try_stack[--ss_try_top], 1);
+        int idx = --ss_try_top;
+        ss_call_depth = ss_try_depth_save[idx];
+        longjmp(ss_try_stack[idx], 1);
     }
     fprintf(stderr, "RuntimeError: %s\n", ss_last_err_msg);
     exit(1);
 }
 
-static inline SSVal ss_null(void) { SSVal v; v.tag = SS_NULL; v.as.i = 0; return v; }
-static inline SSVal ss_int(int64_t x) { SSVal v; v.tag = SS_INT; v.as.i = x; return v; }
-static inline SSVal ss_float(double x) { SSVal v; v.tag = SS_FLOAT; v.as.f = x; return v; }
-static inline SSVal ss_bool(bool b) { SSVal v; v.tag = SS_BOOL; v.as.b = b; return v; }
-static inline SSVal ss_str_take(char *s) { SSVal v; v.tag = SS_STR; v.as.s = s; return v; }
-static inline void ss_set_str_len(const char *ptr, size_t len);
+static inline SSVal ss_null(void) { SSVal v; v.tag = SS_NULL; v.str_len = 0; v.as.i = 0; return v; }
+static inline SSVal ss_int(int64_t x) { SSVal v; v.tag = SS_INT; v.str_len = 0; v.as.i = x; return v; }
+static inline SSVal ss_float(double x) { SSVal v; v.tag = SS_FLOAT; v.str_len = 0; v.as.f = x; return v; }
+static inline SSVal ss_bool(bool b) { SSVal v; v.tag = SS_BOOL; v.str_len = 0; v.as.b = b; return v; }
+static inline SSVal ss_str_len_take(char *s, size_t n) {
+    SSVal v; v.tag = SS_STR; v.str_len = n; v.as.s = s; return v;
+}
+static inline SSVal ss_str_take(char *s) {
+    size_t n = s ? strlen(s) : 0;
+    return ss_str_len_take(s, n);
+}
+static inline SSVal ss_str_len(const char *s, size_t n) {
+    char *copy = (char *)ss_arena_alloc(n + 1);
+    if (s && n > 0) memcpy(copy, s, n);
+    copy[n] = '\0';
+    return ss_str_len_take(copy, n);
+}
 static inline SSVal ss_str(const char *s) {
-    size_t n = strlen(s);
-    char *copy = (char *)malloc(n + 1);
-    memcpy(copy, s, n + 1);
-    ss_set_str_len(copy, n);
-    return ss_str_take(copy);
-}
-
-#define SS_STRLEN_CAP 4096u
-#define SS_STRLEN_MASK (SS_STRLEN_CAP - 1u)
-static struct { const char *ptr; size_t len; } ss_strlen_tab[SS_STRLEN_CAP];
-
-static inline size_t ss_ptr_slot(const char *ptr) {
-    uintptr_t u = (uintptr_t)ptr;
-    return (size_t)(((u >> 3) ^ (u >> 11)) & SS_STRLEN_MASK);
-}
-
-static inline void ss_set_str_len(const char *ptr, size_t len) {
-    if (!ptr) return;
-    size_t idx = ss_ptr_slot(ptr);
-    ss_strlen_tab[idx].ptr = ptr;
-    ss_strlen_tab[idx].len = len;
-}
-
-static inline size_t ss_get_str_len(const char *ptr) {
-    if (!ptr) return 0;
-    size_t idx = ss_ptr_slot(ptr);
-    if (__builtin_expect(ss_strlen_tab[idx].ptr == ptr, 1)) {
-        return ss_strlen_tab[idx].len;
-    }
-    size_t n = strlen(ptr);
-    ss_strlen_tab[idx].ptr = ptr;
-    ss_strlen_tab[idx].len = n;
-    return n;
-}
-
-static inline SSVal ss_str_bytes(const char *s, size_t n) {
-    char *copy = (char *)malloc(n + 1);
-    memcpy(copy, s, n);
-    copy[n] = 0;
-    ss_set_str_len(copy, n);
-    return ss_str_take(copy);
+    return ss_str_len(s, s ? strlen(s) : 0);
 }
 
 static SSList *ss_list_new_cap(size_t cap) {
@@ -141,15 +153,8 @@ static SSList *ss_list_new_cap(size_t cap) {
     return l;
 }
 static inline SSVal ss_list_val(SSList *l) { SSVal v; v.tag = SS_LIST; v.as.list = l; return v; }
-static inline void ss_list_grow(SSList *l) {
-    size_t next_cap = l->cap < 16 ? 16 : (l->cap + (l->cap >> 1));
-    SSVal *next_items = (SSVal *)realloc(l->items, next_cap * sizeof(SSVal));
-    if (!next_items) ss_throw("Out of memory growing list");
-    l->items = next_items;
-    l->cap = next_cap;
-}
 static inline void ss_list_push(SSList *l, SSVal val) {
-    if (__builtin_expect(l->len >= l->cap, 0)) { ss_list_grow(l); }
+    if (l->len >= l->cap) { l->cap *= 2; l->items = (SSVal *)realloc(l->items, l->cap * sizeof(SSVal)); }
     l->items[l->len++] = val;
 }
 
@@ -197,48 +202,38 @@ static inline bool ss_truthy(SSVal v) {
 static char *ss_to_cstr(SSVal v) {
     char buf[128];
     switch (v.tag) {
-        case SS_INT: {
-            int n = snprintf(buf, sizeof(buf), "%lld", (long long)v.as.i);
-            return ss_str_bytes(buf, n > 0 ? (size_t)n : 0).as.s;
-        }
-        case SS_FLOAT: {
-            int n = snprintf(buf, sizeof(buf), "%.15g", v.as.f);
-            return ss_str_bytes(buf, n > 0 ? (size_t)n : 0).as.s;
-        }
-        case SS_STR: return ss_str_bytes(v.as.s, ss_get_str_len(v.as.s)).as.s;
-        case SS_BOOL: return v.as.b ? ss_str_bytes("True", 4).as.s : ss_str_bytes("False", 5).as.s;
-        case SS_NULL: return ss_str_bytes("null", 4).as.s;
-        case SS_RAW: {
-            int n = snprintf(buf, sizeof(buf), "raw(%zu bytes)", v.as.raw->len);
-            return ss_str_bytes(buf, n > 0 ? (size_t)n : 0).as.s;
-        }
+        case SS_INT: snprintf(buf, sizeof(buf), "%lld", (long long)v.as.i); return ss_str(buf).as.s;
+        case SS_FLOAT: snprintf(buf, sizeof(buf), "%.15g", v.as.f); return ss_str(buf).as.s;
+        case SS_STR: return v.as.s;
+        case SS_BOOL: return ss_str(v.as.b ? "True" : "False").as.s;
+        case SS_NULL: return ss_str("null").as.s;
+        case SS_RAW: snprintf(buf, sizeof(buf), "raw(%zu bytes)", v.as.raw->len); return ss_str(buf).as.s;
         case SS_LIST: {
-            size_t cap = v.as.list->len * 12 + 4, len = 1;
-            char *out = (char *)malloc(cap);
-            out[0] = '[';
+            size_t cap = 64, len = 1; char *tmp = (char *)malloc(cap); tmp[0] = '[';
             for (size_t i = 0; i < v.as.list->len; i++) {
-                if (i > 0) {
-                    if (len + 3 >= cap) { cap *= 2; out = (char *)realloc(out, cap); }
-                    out[len++] = ','; out[len++] = ' ';
-                }
+                if (i > 0) { if (len + 3 >= cap) { cap *= 2; tmp = (char *)realloc(tmp, cap); } tmp[len++] = ','; tmp[len++] = ' '; }
                 SSVal item = v.as.list->items[i];
                 char *sub = ss_to_cstr(item);
-                size_t sl = ss_get_str_len(sub);
-                while (len + sl + 8 >= cap) { cap *= 2; out = (char *)realloc(out, cap); }
-                if (item.tag == SS_STR) out[len++] = '"';
-                memcpy(out + len, sub, sl); len += sl;
-                if (item.tag == SS_STR) out[len++] = '"';
-                free(sub);
+                size_t sl = strlen(sub);
+                while (len + sl + 8 >= cap) { cap *= 2; tmp = (char *)realloc(tmp, cap); }
+                if (item.tag == SS_STR) tmp[len++] = '"';
+                memcpy(tmp + len, sub, sl); len += sl;
+                if (item.tag == SS_STR) tmp[len++] = '"';
             }
-            out[len++] = ']'; out[len] = '\0';
-            ss_set_str_len(out, len);
+            tmp[len++] = ']'; tmp[len] = '\0';
+            char *out = (char *)ss_arena_alloc(len + 1);
+            memcpy(out, tmp, len + 1);
+            free(tmp);
             return out;
         }
-        case SS_DIC: return ss_str_bytes("<dic>", 5).as.s;
-        case SS_OBJ: return ss_str_bytes("<object>", 8).as.s;
-        default: return ss_str_bytes("null", 4).as.s;
+        case SS_DIC: return ss_str("<dic>").as.s;
+        case SS_OBJ: return ss_str("<object>").as.s;
+        default: return ss_str("null").as.s;
     }
 }
+
+static inline int64_t ss_div_i(int64_t a, int64_t b) { if (b == 0) ss_throw("Division by zero"); return a / b; }
+static inline int64_t ss_mod_i(int64_t a, int64_t b) { if (b == 0) ss_throw("Modulo by zero"); return a % b; }
 
 static inline SSVal ss_add(SSVal a, SSVal b) {
     if (__builtin_expect(a.tag == SS_INT && b.tag == SS_INT, 1)) return ss_int(a.as.i + b.as.i);
@@ -247,12 +242,13 @@ static inline SSVal ss_add(SSVal a, SSVal b) {
     if (a.tag == SS_FLOAT && b.tag == SS_INT) return ss_float(a.as.f + (double)b.as.i);
     if (a.tag == SS_STR || b.tag == SS_STR) {
         char *sa = ss_to_cstr(a), *sb = ss_to_cstr(b);
-        size_t la = ss_get_str_len(sa), lb = ss_get_str_len(sb);
-        char *out = (char *)malloc(la + lb + 1);
-        memcpy(out, sa, la); memcpy(out + la, sb, lb + 1);
-        ss_set_str_len(out, la + lb);
-        free(sa); free(sb);
-        return ss_str_take(out);
+        size_t la = (a.tag == SS_STR) ? a.str_len : strlen(sa);
+        size_t lb = (b.tag == SS_STR) ? b.str_len : strlen(sb);
+        char *out = (char *)ss_arena_alloc(la + lb + 1);
+        if (la > 0) memcpy(out, sa, la);
+        if (lb > 0) memcpy(out + la, sb, lb);
+        out[la + lb] = '\0';
+        return ss_str_len_take(out, la + lb);
     }
     ss_throw("Invalid '+' operands");
     return ss_null();
@@ -287,7 +283,7 @@ static inline bool ss_eq_bool(SSVal a, SSVal b) {
     if (a.tag == SS_FLOAT && b.tag == SS_FLOAT) return a.as.f == b.as.f;
     if (a.tag == SS_INT && b.tag == SS_FLOAT) return (double)a.as.i == b.as.f;
     if (a.tag == SS_FLOAT && b.tag == SS_INT) return a.as.f == (double)b.as.i;
-    if (a.tag == SS_STR && b.tag == SS_STR) { size_t la = ss_get_str_len(a.as.s), lb = ss_get_str_len(b.as.s); return la == lb && memcmp(a.as.s, b.as.s, la) == 0; }
+    if (a.tag == SS_STR && b.tag == SS_STR) return strcmp(a.as.s, b.as.s) == 0;
     if (a.tag == SS_BOOL && b.tag == SS_BOOL) return a.as.b == b.as.b;
     if (a.tag == SS_NULL && b.tag == SS_NULL) return true;
     return false;
@@ -323,65 +319,79 @@ static inline SSVal ss_neg(SSVal a) {
 
 static inline SSVal ss_index(SSVal obj, SSVal idx) {
     if (__builtin_expect(obj.tag == SS_LIST && idx.tag == SS_INT, 1)) {
-        SSList *l = obj.as.list;
-        uint64_t u = (uint64_t)idx.as.i;
-        if (__builtin_expect(u >= (uint64_t)l->len, 0)) ss_throw("List index out of bounds");
-        return l->items[u];
+        int64_t i = idx.as.i;
+        if (i < 0 || (size_t)i >= obj.as.list->len) ss_throw("List index out of bounds");
+        return obj.as.list->items[i];
     }
-    if (obj.tag == SS_DIC) {
-        char *k = ss_to_cstr(idx); SSVal r = ss_dic_get(obj.as.dic, k); free(k); return r;
-    }
+    if (obj.tag == SS_DIC) return ss_dic_get(obj.as.dic, ss_to_cstr(idx));
     if (obj.tag == SS_STR && idx.tag == SS_INT) {
         int64_t i = idx.as.i;
-        size_t slen = ss_get_str_len(obj.as.s);
-        if (i < 0 || (size_t)i >= slen) ss_throw("String index out of bounds");
+        if (i < 0 || (size_t)i >= obj.str_len) ss_throw("String index out of bounds");
         char b[2] = { obj.as.s[i], '\0' };
-        return ss_str_bytes(b, 1);
+        return ss_str(b);
     }
     ss_throw("Value not indexable"); return ss_null();
 }
 
+static inline SSVal ss_index_i(SSVal obj, int64_t i) {
+    if (__builtin_expect(obj.tag == SS_LIST, 1)) {
+        if (i < 0 || (size_t)i >= obj.as.list->len) ss_throw("List index out of bounds");
+        return obj.as.list->items[i];
+    }
+    return ss_index(obj, ss_int(i));
+}
+
 static inline void ss_set_index(SSVal obj, SSVal idx, SSVal val) {
     if (__builtin_expect(obj.tag == SS_LIST && idx.tag == SS_INT, 1)) {
-        SSList *l = obj.as.list;
-        uint64_t u = (uint64_t)idx.as.i;
-        if (__builtin_expect(u >= (uint64_t)l->len, 0)) ss_throw("List index out of bounds");
-        l->items[u] = val;
+        int64_t i = idx.as.i;
+        if (i < 0 || (size_t)i >= obj.as.list->len) ss_throw("List index out of bounds");
+        obj.as.list->items[i] = val;
         return;
     }
-    if (obj.tag == SS_DIC) {
-        char *k = ss_to_cstr(idx); ss_dic_set(obj.as.dic, k, val); free(k); return;
-    }
+    if (obj.tag == SS_DIC) { ss_dic_set(obj.as.dic, ss_to_cstr(idx), val); return; }
     ss_throw("Cannot index-assign value");
 }
 
+static inline void ss_set_index_i(SSVal obj, int64_t i, SSVal val) {
+    if (__builtin_expect(obj.tag == SS_LIST, 1)) {
+        if (i < 0 || (size_t)i >= obj.as.list->len) ss_throw("List index out of bounds");
+        obj.as.list->items[i] = val;
+        return;
+    }
+    ss_set_index(obj, ss_int(i), val);
+}
+
+static void ss_write_bytes_nl(const char *data, size_t len) {
+    if (data != NULL && len > 0) {
+        fwrite(data, 1, len, stdout);
+    }
+    putchar('\n');
+}
 static SSVal ss_write(SSVal v) {
-    if (v.tag == SS_STR) {
-        size_t n = ss_get_str_len(v.as.s);
-        fwrite(v.as.s, 1, n, stdout);
-        putchar(10);
+    if (v.tag == SS_STR && v.as.s != NULL) {
+        ss_write_bytes_nl(v.as.s, v.str_len);
         return v;
     }
-    char *s = ss_to_cstr(v);
-    puts(s);
-    free(s);
+    puts(ss_to_cstr(v));
     return v;
 }
-static SSVal ss_len(SSVal v) {
-    if (v.tag == SS_LIST) return ss_int((int64_t)v.as.list->len);
-    if (v.tag == SS_STR) return ss_int((int64_t)ss_get_str_len(v.as.s));
-    if (v.tag == SS_DIC) return ss_int((int64_t)v.as.dic->len);
-    if (v.tag == SS_RAW) return ss_int((int64_t)v.as.raw->len);
-    return ss_int(0);
+static inline int64_t ss_len_i(SSVal v) {
+    if (v.tag == SS_LIST) return (int64_t)v.as.list->len;
+    if (v.tag == SS_STR) return (int64_t)v.str_len;
+    if (v.tag == SS_DIC) return (int64_t)v.as.dic->len;
+    if (v.tag == SS_RAW) return (int64_t)v.as.raw->len;
+    return 0;
 }
+static SSVal ss_len(SSVal v) { return ss_int(ss_len_i(v)); }
 static SSVal ss_cast_str(SSVal v) { return ss_str_take(ss_to_cstr(v)); }
-static SSVal ss_cast_int(SSVal v) {
-    if (v.tag == SS_INT) return v;
-    if (v.tag == SS_FLOAT) return ss_int((int64_t)v.as.f);
-    if (v.tag == SS_BOOL) return ss_int(v.as.b ? 1 : 0);
-    if (v.tag == SS_STR) return ss_int(strtoll(v.as.s, NULL, 10));
-    ss_throw("Cannot cast to int"); return ss_int(0);
+static int64_t ss_cast_int_i(SSVal v) {
+    if (v.tag == SS_INT) return v.as.i;
+    if (v.tag == SS_FLOAT) return (int64_t)v.as.f;
+    if (v.tag == SS_BOOL) return v.as.b ? 1 : 0;
+    if (v.tag == SS_STR) return strtoll(v.as.s, NULL, 10);
+    ss_throw("Cannot cast to int"); return 0;
 }
+static SSVal ss_cast_int(SSVal v) { return ss_int(ss_cast_int_i(v)); }
 static SSVal ss_cast_float(SSVal v) {
     if (v.tag == SS_FLOAT) return v;
     if (v.tag == SS_INT) return ss_float((double)v.as.i);
@@ -394,27 +404,25 @@ static void ss_timer_start(SSVal idv) {
     char *id = ss_to_cstr(idv);
     for (int i = 0; i < 64; i++) {
         if (!ss_timers[i].active || strcmp(ss_timers[i].id, id) == 0) {
-            if (!ss_timers[i].active) ss_timers[i].id = ss_str(id).as.s;
+            if (!ss_timers[i].active) {
+                size_t n = strlen(id); ss_timers[i].id = (char *)malloc(n + 1); memcpy(ss_timers[i].id, id, n + 1);
+            }
             ss_timers[i].active = true;
             ss_timers[i].start_s = ss_now_sec();
-            free(id); return;
+            return;
         }
     }
-    free(id);
 }
 static SSVal ss_timer_read(SSVal idv) {
     char *id = ss_to_cstr(idv); double now = ss_now_sec();
     for (int i = 0; i < 64; i++) {
-        if (ss_timers[i].active && strcmp(ss_timers[i].id, id) == 0) {
-            free(id); return ss_float(now - ss_timers[i].start_s);
-        }
+        if (ss_timers[i].active && strcmp(ss_timers[i].id, id) == 0) return ss_float(now - ss_timers[i].start_s);
     }
-    free(id); return ss_float(0.0);
+    return ss_float(0.0);
 }
 static void ss_timer_clear(SSVal idv) {
     char *id = ss_to_cstr(idv);
     for (int i = 0; i < 64; i++) if (ss_timers[i].active && strcmp(ss_timers[i].id, id) == 0) ss_timers[i].active = false;
-    free(id);
 }
 static uint64_t ss_rng_state = 0;
 static SSVal ss_random(SSVal minv, SSVal maxv) {
@@ -440,7 +448,7 @@ static SSVal ss_math_abs(SSVal v) { return v.tag == SS_INT ? ss_int(v.as.i < 0 ?
 static SSVal ss_math_floor(SSVal v) { return ss_int((int64_t)floor(v.tag == SS_FLOAT ? v.as.f : (double)v.as.i)); }
 static SSVal ss_math_ceil(SSVal v) { return ss_int((int64_t)ceil(v.tag == SS_FLOAT ? v.as.f : (double)v.as.i)); }
 static SSVal ss_input(SSVal p) {
-    char *ps = ss_to_cstr(p); printf("%s", ps); fflush(stdout); free(ps);
+    printf("%s", ss_to_cstr(p)); fflush(stdout);
     char buf[4096]; if (!fgets(buf, sizeof(buf), stdin)) return ss_str("");
     size_t n = strlen(buf); while (n > 0 && (buf[n-1] == '\n' || buf[n-1] == '\r')) buf[--n] = '\0';
     return ss_str(buf);
@@ -458,7 +466,9 @@ pub fn build_native_executable(src_path: &Path, out_path: &Path) -> Result<(), S
     let src = fs::read_to_string(src_path)
         .map_err(|e| SpadeError::compile(format!("Failed to read '{}': {e}", src_path.display()), None))?;
     let c_code = compile_to_c(&src, src_path.parent())?;
-    let c_tmp = std::env::temp_dir().join(format!("spadescript_aot_{}.c", std::process::id()));
+    static NEXT_AOT_TMP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = NEXT_AOT_TMP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let c_tmp = std::env::temp_dir().join(format!("spadescript_aot_{}_{}.c", std::process::id(), seq));
     fs::write(&c_tmp, &c_code)
         .map_err(|e| SpadeError::compile(format!("Failed to write temp C file: {e}"), None))?;
 
@@ -466,13 +476,23 @@ pub fn build_native_executable(src_path: &Path, out_path: &Path) -> Result<(), S
     let is_tcc = cc.to_ascii_lowercase().contains("tcc");
     let mut cmd = Command::new(&cc);
     if !is_tcc {
-        cmd.args(["-O3", "-std=c11", "-Wno-unused-function", "-Wno-unused-variable", "-Wno-unused-but-set-variable"]);
+        cmd.args([
+            "-O3",
+            "-march=native",
+            "-fno-math-errno",
+            "-std=c11",
+            "-Wno-unused-function",
+            "-Wno-unused-variable",
+            "-Wno-unused-but-set-variable",
+        ]);
     }
     cmd.arg(&c_tmp).arg("-o").arg(out_path);
     if !cfg!(windows) {
         cmd.arg("-lm");
     }
-    let status = cmd.status().map_err(|e| SpadeError::compile(format!("Failed to invoke C compiler '{cc}': {e}"), None))?;
+    let status = cmd
+        .status()
+        .map_err(|e| SpadeError::compile(format!("Failed to invoke C compiler '{cc}': {e}"), None))?;
 
     let _ = fs::remove_file(&c_tmp);
     if !status.success() {
@@ -513,7 +533,7 @@ struct CCodegen {
     entry_name: Option<String>,
     tmp_id: usize,
     local_scopes: Vec<HashSet<String>>,
-    forced_types: HashMap<String, ValueType>,
+    unboxed_ints: HashSet<String>,
 }
 
 impl CCodegen {
@@ -530,7 +550,7 @@ impl CCodegen {
             entry_name: None,
             tmp_id: 0,
             local_scopes: Vec::new(),
-            forced_types: HashMap::new(),
+            unboxed_ints: HashSet::new(),
         }
     }
 
@@ -538,8 +558,7 @@ impl CCodegen {
 
     fn flatten_imports(&mut self, stmts: &[Stmt], dir: Option<&Path>, acc: &mut Vec<Stmt>) -> Result<(), SpadeError> {
         for s in stmts {
-            if let Stmt::GetImport { module, alias, .. } = s {
-                if alias.is_some() || module == "godot" || module == "godot.ss" { return Err(SpadeError::compile("Use VM for aliased/godot imports", None)); }
+            if let Stmt::GetImport { module, .. } = s {
                 if module == "ss.math" || module == "ss.str" { continue; }
                 let mut cands = Vec::new();
                 if let Some(d) = dir {
@@ -597,7 +616,7 @@ impl CCodegen {
                     self.sets.insert(name.clone());
                     set_decls.push((name, cases));
                 }
-                Stmt::EventDecl { visibility: _, name, body, .. } => {
+                Stmt::EventDecl { name, body, .. } => {
                     self.events.insert(name.clone());
                     ev_decls.push((name, body));
                 }
@@ -619,22 +638,12 @@ impl CCodegen {
         }
         let _ = writeln!(self.out, "static SSVal v_pi, v_e;");
 
-        for d in &fn_decls {
-            self.emit_fn_sig(d, ";")?;
-        }
-        for (name, _) in &set_decls {
-            let _ = writeln!(self.out, "static SSVal set_{name}(SSVal _key);");
-        }
-        for (name, _) in &ev_decls {
-            let _ = writeln!(self.out, "static void ev_{name}(void);");
-        }
-        if let Some(ref init) = init_decl {
-            self.emit_fn_sig(init, ";")?;
-        }
+        for d in &fn_decls { self.emit_fn_sig(d, ";")?; }
+        for (name, _) in &set_decls { let _ = writeln!(self.out, "static SSVal set_{name}(SSVal _key);"); }
+        for (name, _) in &ev_decls { let _ = writeln!(self.out, "static void ev_{name}(void);"); }
+        if let Some(ref init) = init_decl { self.emit_fn_sig(init, ";")?; }
 
-        for d in &fn_decls {
-            self.emit_fn_def(d)?;
-        }
+        for d in &fn_decls { self.emit_fn_def(d)?; }
         for (name, cases) in &set_decls {
             let _ = writeln!(self.out, "static SSVal set_{name}(SSVal _key) {{");
             self.local_scopes.push(HashSet::new());
@@ -644,8 +653,7 @@ impl CCodegen {
                 self.local_scopes.push(HashSet::new());
                 for bs in body { self.emit_stmt(bs, 4)?; }
                 self.local_scopes.pop();
-                let _ = writeln!(self.out, "    return _key;");
-                let _ = writeln!(self.out, "  }}");
+                let _ = writeln!(self.out, "    return _key;\n  }}");
             }
             self.local_scopes.pop();
             let _ = writeln!(self.out, "  return ss_null();\n}}");
@@ -657,25 +665,19 @@ impl CCodegen {
             self.local_scopes.pop();
             let _ = writeln!(self.out, "}}");
         }
-        if let Some(ref init) = init_decl {
-            self.emit_fn_def(init)?;
-        }
+        if let Some(ref init) = init_decl { self.emit_fn_def(init)?; }
 
         let _ = writeln!(self.out, "static void ss_top_level(void) {{");
         let _ = writeln!(self.out, "  v_pi = ss_float({:.17});", std::f64::consts::PI);
         let _ = writeln!(self.out, "  v_e = ss_float({:.17});", std::f64::consts::E);
         self.local_scopes.push(self.globals.clone());
-        for s in &top_stmts {
-            self.emit_stmt(s, 2)?;
-        }
+        for s in &top_stmts { self.emit_stmt(s, 2)?; }
         self.local_scopes.pop();
         let _ = writeln!(self.out, "}}");
 
         let _ = writeln!(self.out, "int main(void) {{");
         let _ = writeln!(self.out, "  ss_top_level();");
-        if let Some(ref ename) = self.entry_name {
-            let _ = writeln!(self.out, "  fn_{ename}();");
-        }
+        if let Some(ref ename) = self.entry_name { let _ = writeln!(self.out, "  fn_{ename}();"); }
         let _ = writeln!(self.out, "  return 0;\n}}");
         Ok(std::mem::take(&mut self.out))
     }
@@ -691,25 +693,69 @@ impl CCodegen {
     }
 
     fn emit_fn_def(&mut self, d: &FnDecl) -> Result<(), SpadeError> {
-        if !d.subfunctions.is_empty() { return Err(SpadeError::compile("Subfunctions use VM", Some(d.span))); }
         self.emit_fn_sig(d, " {")?;
-        let _ = writeln!(self.out, "  if (++ss_call_depth > SS_MAX_CALL_DEPTH) {{ ss_throw(\"Maximum call depth exceeded\"); }}");
+        let _ = writeln!(self.out, "  if (++ss_call_depth > SS_MAX_CALL_DEPTH) {{ ss_call_depth--; ss_throw(\"Maximum call depth exceeded\"); }}");
         let mut scope = HashSet::new();
         for p in &d.params {
             let n = match p { ParamSpec::Positional(s) => s, ParamSpec::NamedAlias { local_name, .. } => local_name };
             scope.insert(n.clone());
         }
+        let saved_unboxed = std::mem::take(&mut self.unboxed_ints);
+        self.unboxed_ints = infer_unboxed_ints(&d.body, &d.params, &self.globals);
         self.local_scopes.push(scope);
-        for s in &d.body {
-            self.emit_stmt(s, 2)?;
-        }
+        for s in &d.body { self.emit_stmt(s, 2)?; }
         self.local_scopes.pop();
+        self.unboxed_ints = saved_unboxed;
         let _ = writeln!(self.out, "  ss_call_depth--;\n  return ss_null();\n}}");
         Ok(())
     }
 
+    fn is_int_expr(&self, expr: &Expr) -> bool {
+        is_int_expr_with(expr, &self.unboxed_ints)
+    }
+
+    fn emit_int_expr(&mut self, expr: &Expr) -> Result<String, SpadeError> {
+        Ok(match expr {
+            Expr::Int(v, _) => format!("{v}LL"),
+            Expr::TypeDefault(ValueType::Int, _) => "0LL".to_string(),
+            Expr::Ident(n, _) if self.unboxed_ints.contains(n) => format!("v_{n}"),
+            Expr::Unary { op: UnaryOp::Neg, expr, .. } => format!("(-({}))", self.emit_int_expr(expr)?),
+            Expr::Binary { left, op, right, .. } => {
+                let l = self.emit_int_expr(left)?;
+                let r = self.emit_int_expr(right)?;
+                match op {
+                    BinaryOp::Add => format!("({l} + {r})"),
+                    BinaryOp::Sub => format!("({l} - {r})"),
+                    BinaryOp::Mul => format!("({l} * {r})"),
+                    BinaryOp::Div => format!("ss_div_i({l}, {r})"),
+                    BinaryOp::Mod => format!("ss_mod_i({l}, {r})"),
+                    _ => unreachable!(),
+                }
+            }
+            Expr::Cast { expr, target: ValueType::Int, .. } => format!("ss_cast_int_i({})", self.emit_expr(expr)?),
+            Expr::BracketCall { callee, args, .. }
+                if matches!(callee.as_ref(), Expr::Ident(n, _) if n == "len") && args.len() == 1 =>
+            {
+                let a0 = match &args[0] { CallArg::Positional(e) | CallArg::Named { value: e, .. } => self.emit_expr(e)? };
+                format!("ss_len_i({a0})")
+            }
+            other => format!("({}).as.i", self.emit_expr(other)?),
+        })
+    }
+
     fn emit_cond_bool(&mut self, expr: &Expr) -> Result<String, SpadeError> {
         if let Expr::Binary { left, op, right, .. } = expr {
+            if self.is_int_expr(left) && self.is_int_expr(right) {
+                let cop = match op {
+                    BinaryOp::Lt => Some("<"), BinaryOp::Gt => Some(">"),
+                    BinaryOp::Lte => Some("<="), BinaryOp::Gte => Some(">="),
+                    BinaryOp::Eq => Some("=="), BinaryOp::Neq => Some("!="),
+                    _ => None,
+                };
+                if let Some(c) = cop {
+                    return Ok(format!("({} {c} {})", self.emit_int_expr(left)?, self.emit_int_expr(right)?));
+                }
+            }
             let fname = match op {
                 BinaryOp::Lt => Some("ss_cond_lt"), BinaryOp::Gt => Some("ss_cond_gt"),
                 BinaryOp::Lte => Some("ss_cond_lte"), BinaryOp::Gte => Some("ss_cond_gte"),
@@ -731,6 +777,19 @@ impl CCodegen {
         let pad = " ".repeat(indent);
         match stmt {
             Stmt::VarDecl { name, forced_type, init, .. } => {
+                if self.unboxed_ints.contains(name) {
+                    let rhs = match init {
+                        Some(e) => self.emit_int_expr(e)?,
+                        None => "0LL".to_string(),
+                    };
+                    if self.is_declared_local(name) {
+                        let _ = writeln!(self.out, "{pad}v_{name} = {rhs};");
+                    } else {
+                        if let Some(top) = self.local_scopes.last_mut() { top.insert(name.clone()); }
+                        let _ = writeln!(self.out, "{pad}int64_t v_{name} = {rhs};");
+                    }
+                    return Ok(());
+                }
                 let rhs = match init {
                     Some(e) => self.emit_expr(e)?,
                     None => match forced_type {
@@ -738,82 +797,60 @@ impl CCodegen {
                         Some(ValueType::Float) => "ss_float(0.0)".into(),
                         Some(ValueType::Bool) => "ss_bool(false)".into(),
                         Some(ValueType::Str) => "ss_str(\"\")".into(),
-                        Some(ValueType::List) => "ss_list_val(ss_list_new_cap(4))".into(),
+                        Some(ValueType::List) => "ss_list_val(ss_list_new_cap(16))".into(),
                         Some(ValueType::Dic) => "ss_dic_val(ss_dic_new())".into(),
                         _ => "ss_null()".into(),
                     },
                 };
-                let check_code = match forced_type {
-                    Some(ValueType::Int) => Some(("SS_INT", "Int")),
-                    Some(ValueType::Float) => Some(("SS_FLOAT", "Float")),
-                    Some(ValueType::Bool) => Some(("SS_BOOL", "Bool")),
-                    Some(ValueType::Str) => Some(("SS_STR", "Str")),
-                    Some(ValueType::Raw) => Some(("SS_RAW", "Raw")),
-                    Some(ValueType::List) => Some(("SS_LIST", "List")),
-                    Some(ValueType::Dic) => Some(("SS_DIC", "Dic")),
-                    Some(ValueType::Null) => Some(("SS_NULL", "Null")),
-                    None => None,
-                };
-                if let Some(ft) = forced_type {
-                    self.forced_types.insert(name.clone(), *ft);
-                } else {
-                    self.forced_types.remove(name);
-                }
                 if self.is_declared_local(name) {
                     let _ = writeln!(self.out, "{pad}v_{name} = {rhs};");
                 } else {
                     if let Some(top) = self.local_scopes.last_mut() { top.insert(name.clone()); }
                     let _ = writeln!(self.out, "{pad}SSVal v_{name} = {rhs};");
                 }
-                if let Some((tag, ty_label)) = check_code {
-                    let _ = writeln!(
-                        self.out,
-                        "{pad}if (v_{name}.tag != {tag}) {{ ss_throw(\"Type mismatch for '{name}': expected {ty_label}\"); }}"
-                    );
-                }
             }
             Stmt::LockVar { .. } => {}
-            Stmt::Assign { target, value, .. } => {
-                let rhs = self.emit_expr(value)?;
-                match target {
-                    AssignTarget::Var(name) => {
-                        let check_code = self.forced_types.get(name).and_then(|ft| match ft {
-                            ValueType::Int => Some(("SS_INT", "Int")),
-                            ValueType::Float => Some(("SS_FLOAT", "Float")),
-                            ValueType::Bool => Some(("SS_BOOL", "Bool")),
-                            ValueType::Str => Some(("SS_STR", "Str")),
-                            ValueType::Raw => Some(("SS_RAW", "Raw")),
-                            ValueType::List => Some(("SS_LIST", "List")),
-                            ValueType::Dic => Some(("SS_DIC", "Dic")),
-                            ValueType::Null => Some(("SS_NULL", "Null")),
-                        });
+            Stmt::Assign { target, value, .. } => match target {
+                AssignTarget::Var(name) => {
+                    if self.unboxed_ints.contains(name) {
                         if let Expr::Binary { left, op, right, .. } = value
                             && let (Expr::Ident(ln, _), Expr::Int(d, _)) = (left.as_ref(), right.as_ref())
                             && ln == name && matches!(op, BinaryOp::Add | BinaryOp::Sub)
                         {
                             let delta = if *op == BinaryOp::Add { *d } else { -*d };
-                            let _ = writeln!(self.out, "{pad}ss_inc(&v_{name}, {delta}LL);");
+                            let _ = writeln!(self.out, "{pad}v_{name} += {delta}LL;");
                         } else {
+                            let rhs = self.emit_int_expr(value)?;
                             let _ = writeln!(self.out, "{pad}v_{name} = {rhs};");
                         }
-                        if let Some((tag, ty_label)) = check_code {
-                            let _ = writeln!(
-                                self.out,
-                                "{pad}if (v_{name}.tag != {tag}) {{ ss_throw(\"Type mismatch for '{name}': expected {ty_label}\"); }}"
-                            );
-                        }
+                    } else if let Expr::Binary { left, op, right, .. } = value
+                        && let (Expr::Ident(ln, _), Expr::Int(d, _)) = (left.as_ref(), right.as_ref())
+                        && ln == name && matches!(op, BinaryOp::Add | BinaryOp::Sub)
+                    {
+                        let delta = if *op == BinaryOp::Add { *d } else { -*d };
+                        let _ = writeln!(self.out, "{pad}ss_inc(&v_{name}, {delta}LL);");
+                    } else {
+                        let rhs = self.emit_expr(value)?;
+                        let _ = writeln!(self.out, "{pad}v_{name} = {rhs};");
                     }
-                    AssignTarget::Index { object, index } => {
-                        let o = self.emit_expr(object)?;
+                }
+                AssignTarget::Index { object, index } => {
+                    let rhs = self.emit_expr(value)?;
+                    let o = self.emit_expr(object)?;
+                    if self.is_int_expr(index) {
+                        let idx = self.emit_int_expr(index)?;
+                        let _ = writeln!(self.out, "{pad}ss_set_index_i({o}, {idx}, {rhs});");
+                    } else {
                         let idx = self.emit_expr(index)?;
                         let _ = writeln!(self.out, "{pad}ss_set_index({o}, {idx}, {rhs});");
                     }
-                    AssignTarget::Field { object, field } => {
-                        let o = self.emit_expr(object)?;
-                        let _ = writeln!(self.out, "{pad}ss_dic_set({o}.as.dic, {field:?}, {rhs});");
-                    }
                 }
-            }
+                AssignTarget::Field { object, field } => {
+                    let rhs = self.emit_expr(value)?;
+                    let o = self.emit_expr(object)?;
+                    let _ = writeln!(self.out, "{pad}ss_dic_set({o}.as.dic, {field:?}, {rhs});");
+                }
+            },
             Stmt::If { branches, else_branch, .. } => {
                 for (i, (opt_cond, body)) in branches.iter().enumerate() {
                     let kw = if i == 0 { "if" } else { "else if" };
@@ -845,8 +882,12 @@ impl CCodegen {
             }
             Stmt::Loop { count, body, .. } => {
                 let tid = self.next_tmp();
-                let cnt = self.emit_expr(count)?;
-                let _ = writeln!(self.out, "{pad}for (int64_t _lc_{tid} = ({cnt}).as.i; _lc_{tid} > 0; _lc_{tid}--) {{");
+                let cnt_i = if self.is_int_expr(count) {
+                    self.emit_int_expr(count)?
+                } else {
+                    format!("({}).as.i", self.emit_expr(count)?)
+                };
+                let _ = writeln!(self.out, "{pad}for (int64_t _lc_{tid} = {cnt_i}; _lc_{tid} > 0; _lc_{tid}--) {{");
                 self.local_scopes.push(HashSet::new());
                 for s in body { self.emit_stmt(s, indent + 2)?; }
                 self.local_scopes.pop();
@@ -861,13 +902,10 @@ impl CCodegen {
                     Some(ValueType::Str) => format!("ss_cast_str({rv})"),
                     _ => rv,
                 };
-                let tid = self.next_tmp();
-                let _ = writeln!(self.out, "{pad}SSVal _ret_{tid} = {wrapped};");
-                let _ = writeln!(self.out, "{pad}ss_call_depth--;");
-                let _ = writeln!(self.out, "{pad}return _ret_{tid};");
+                let _ = writeln!(self.out, "{pad}{{ SSVal _rv = {wrapped}; ss_call_depth--; return _rv; }}");
             }
             Stmt::AttemptHandle { try_body, err_var, handle_body, .. } => {
-                let _ = writeln!(self.out, "{pad}if (setjmp(ss_try_stack[ss_try_top++]) == 0) {{");
+                let _ = writeln!(self.out, "{pad}if ((ss_try_depth_save[ss_try_top] = ss_call_depth), setjmp(ss_try_stack[ss_try_top++]) == 0) {{");
                 self.local_scopes.push(HashSet::new());
                 for s in try_body { self.emit_stmt(s, indent + 2)?; }
                 self.local_scopes.pop();
@@ -896,10 +934,13 @@ impl CCodegen {
     }
 
     fn emit_expr(&mut self, expr: &Expr) -> Result<String, SpadeError> {
+        if self.is_int_expr(expr) && !matches!(expr, Expr::Int(_, _) | Expr::TypeDefault(_, _)) {
+            return Ok(format!("ss_int({})", self.emit_int_expr(expr)?));
+        }
         Ok(match expr {
             Expr::Int(v, _) => format!("ss_int({v}LL)"),
             Expr::Float(v, _) => format!("ss_float({v:?})"),
-            Expr::Str(s, _) | Expr::RawStr(s, _) => format!("ss_str_bytes({}, {})", c_escape_str(s), s.len()),
+            Expr::Str(s, _) | Expr::RawStr(s, _) => format!("ss_str_len({}, {}ULL)", c_escape_str(s), s.len()),
             Expr::Bool(b, _) => format!("ss_bool({b})"),
             Expr::Null(_) => "ss_null()".to_string(),
             Expr::TypeDefault(t, _) => match t {
@@ -907,14 +948,17 @@ impl CCodegen {
                 ValueType::Float => "ss_float(0.0)".into(),
                 ValueType::Bool => "ss_bool(false)".into(),
                 ValueType::Str => "ss_str(\"\")".into(),
-                ValueType::List => "ss_list_val(ss_list_new_cap(4))".into(),
+                ValueType::List => "ss_list_val(ss_list_new_cap(16))".into(),
                 ValueType::Dic => "ss_dic_val(ss_dic_new())".into(),
                 _ => "ss_null()".into(),
             },
-            Expr::Ident(name, _) => format!("v_{name}"),
+            Expr::Ident(name, _) => {
+                if self.unboxed_ints.contains(name) { format!("ss_int(v_{name})") }
+                else { format!("v_{name}") }
+            }
             Expr::ListLit(items, _) => {
                 let tid = self.next_tmp();
-                let mut block = format!("({{ SSList *_l{tid} = ss_list_new_cap({}); ", items.len().max(4));
+                let mut block = format!("({{ SSList *_l{tid} = ss_list_new_cap({}); ", items.len().max(16));
                 for item in items {
                     let e = self.emit_expr(item)?;
                     let _ = write!(block, "ss_list_push(_l{tid}, {e}); ");
@@ -928,7 +972,7 @@ impl CCodegen {
                 for (k, v) in entries {
                     let kc = self.emit_expr(k)?;
                     let vc = self.emit_expr(v)?;
-                    let _ = write!(block, "char *_ks{tid} = ss_to_cstr({kc}); ss_dic_set(_d{tid}, _ks{tid}, {vc}); free(_ks{tid}); ");
+                    let _ = write!(block, "ss_dic_set(_d{tid}, ss_to_cstr({kc}), {vc}); ");
                 }
                 let _ = write!(block, "ss_dic_val(_d{tid}); }})");
                 block
@@ -937,7 +981,7 @@ impl CCodegen {
                 let mut acc = "ss_str(\"\")".to_string();
                 for p in parts {
                     let rhs = match p {
-                        FStrPart::Text(t) => format!("ss_str_bytes({}, {})", c_escape_str(t), t.len()),
+                        FStrPart::Text(t) => format!("ss_str({})", c_escape_str(t)),
                         FStrPart::Interp(e) => format!("ss_cast_str({})", self.emit_expr(e)?),
                     };
                     acc = format!("ss_add({acc}, {rhs})");
@@ -990,17 +1034,6 @@ impl CCodegen {
             }
             Expr::BracketCall { callee, args, .. } => {
                 if let Expr::Member { object, field, .. } = callee.as_ref() {
-                    if let Expr::Ident(ns_name, _) = object.as_ref()
-                        && (ns_name == "SpadeScript" || ns_name == "spadescript")
-                        && field == "load"
-                    {
-                        let arg_c = args.first().map(|a| match a {
-                            CallArg::Positional(e) | CallArg::Named { value: e, .. } => self.emit_expr(e),
-                        }).transpose()?.unwrap_or_else(|| "ss_str(\"all\")".into());
-                        return Ok(format!(
-                            "({{ SSVal _w = {arg_c}; printf(\"SPADESCRIPT_WAIT_WARM:%s\\n\", ss_cast_str(_w).as.str ? ss_cast_str(_w).as.str : \"\"); fflush(stdout); ss_int(1); }})"
-                        ));
-                    }
                     let obj_c = self.emit_expr(object)?;
                     match field.as_str() {
                         "add" | "append" => {
@@ -1026,6 +1059,7 @@ impl CCodegen {
                         return Ok(format!("set_{name}({a0})"));
                     }
                     match name.as_str() {
+                        "gc" => return Ok("({ ss_arena_reset(); ss_int(0); })".to_string()),
                         "write" => {
                             let a0 = match args.first() { Some(CallArg::Positional(e) | CallArg::Named { value: e, .. }) => self.emit_expr(e)?, None => "ss_str(\"\")".into() };
                             return Ok(format!("ss_write({a0})"));
@@ -1046,13 +1080,11 @@ impl CCodegen {
                     }
                 }
                 if args.len() == 1 && let CallArg::Positional(idx_e) = &args[0] {
-                    if let Expr::Ident(op_name, _) = idx_e {
-                        if op_name == "sort" {
-                            let obj_c = self.emit_expr(callee)?;
-                            return Ok(format!("({{ SSVal _o = {obj_c}; if (_o.tag == SS_LIST && _o.as.list && _o.as.list->len > 1) {{ qsort(_o.as.list->items, _o.as.list->len, sizeof(SSVal), ss_cmp_vals); }} _o; }})"));
-                        }
-                    }
                     let obj_c = self.emit_expr(callee)?;
+                    if self.is_int_expr(idx_e) {
+                        let idx_i = self.emit_int_expr(idx_e)?;
+                        return Ok(format!("ss_index_i({obj_c}, {idx_i})"));
+                    }
                     let idx_c = self.emit_expr(idx_e)?;
                     return Ok(format!("ss_index({obj_c}, {idx_c})"));
                 }
@@ -1061,6 +1093,127 @@ impl CCodegen {
             _ => return Err(SpadeError::compile("Construct not yet supported in Native AOT mode; use `spadescript run`", Some(expr.span()))),
         })
     }
+}
+
+fn is_int_expr_with(expr: &Expr, ints: &HashSet<String>) -> bool {
+    match expr {
+        Expr::Int(_, _) | Expr::TypeDefault(ValueType::Int, _) => true,
+        Expr::Ident(n, _) => ints.contains(n),
+        Expr::Unary { op: UnaryOp::Neg, expr, .. } => is_int_expr_with(expr, ints),
+        Expr::Binary { left, op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod, right, .. } => {
+            is_int_expr_with(left, ints) && is_int_expr_with(right, ints)
+        }
+        Expr::Cast { target: ValueType::Int, .. } => true,
+        Expr::BracketCall { callee, args, .. }
+            if matches!(callee.as_ref(), Expr::Ident(n, _) if n == "len") && args.len() == 1 => true,
+        _ => false,
+    }
+}
+
+fn collect_decl_counts(stmts: &[Stmt], decl_counts: &mut HashMap<String, usize>, banned: &mut HashSet<String>) {
+    for s in stmts {
+        match s {
+            Stmt::VarDecl { name, forced_type, label, .. } => {
+                *decl_counts.entry(name.clone()).or_insert(0) += 1;
+                if label.is_some() || matches!(forced_type, Some(t) if *t != ValueType::Int) {
+                    banned.insert(name.clone());
+                }
+            }
+            Stmt::If { branches, else_branch, .. } => {
+                for (_, b) in branches { collect_decl_counts(b, decl_counts, banned); }
+                if let Some(eb) = else_branch { collect_decl_counts(eb, decl_counts, banned); }
+            }
+            Stmt::While { body, .. } | Stmt::Loop { body, .. } => collect_decl_counts(body, decl_counts, banned),
+            Stmt::AttemptHandle { try_body, err_var, handle_body, .. } => {
+                banned.insert(err_var.clone());
+                collect_decl_counts(try_body, decl_counts, banned);
+                collect_decl_counts(handle_body, decl_counts, banned);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn check_int_assignments(stmts: &[Stmt], ints: &HashSet<String>, banned: &mut HashSet<String>, changed: &mut bool) {
+    for s in stmts {
+        match s {
+            Stmt::VarDecl { name, forced_type, init, .. } => {
+                if banned.contains(name) { continue; }
+                let ok_ty = forced_type.is_none() || *forced_type == Some(ValueType::Int);
+                let ok_init = match init { Some(e) => is_int_expr_with(e, ints), None => *forced_type == Some(ValueType::Int) };
+                if !(ok_ty && ok_init) && ints.contains(name) {
+                    banned.insert(name.clone());
+                    *changed = true;
+                }
+            }
+            Stmt::Assign { target: AssignTarget::Var(name), value, .. } => {
+                if !is_int_expr_with(value, ints) {
+                    if banned.insert(name.clone()) { *changed = true; }
+                }
+            }
+            Stmt::If { branches, else_branch, .. } => {
+                for (_, b) in branches { check_int_assignments(b, ints, banned, changed); }
+                if let Some(eb) = else_branch { check_int_assignments(eb, ints, banned, changed); }
+            }
+            Stmt::While { body, .. } | Stmt::Loop { body, .. } => check_int_assignments(body, ints, banned, changed),
+            Stmt::AttemptHandle { try_body, handle_body, .. } => {
+                check_int_assignments(try_body, ints, banned, changed);
+                check_int_assignments(handle_body, ints, banned, changed);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn add_candidate_ints(stmts: &[Stmt], ints: &mut HashSet<String>, banned: &HashSet<String>, changed: &mut bool) {
+    for s in stmts {
+        match s {
+            Stmt::VarDecl { name, forced_type, init, .. } => {
+                if banned.contains(name) || ints.contains(name) { continue; }
+                let ok_ty = forced_type.is_none() || *forced_type == Some(ValueType::Int);
+                let ok_init = match init { Some(e) => is_int_expr_with(e, ints), None => *forced_type == Some(ValueType::Int) };
+                if ok_ty && ok_init {
+                    ints.insert(name.clone());
+                    *changed = true;
+                }
+            }
+            Stmt::If { branches, else_branch, .. } => {
+                for (_, b) in branches { add_candidate_ints(b, ints, banned, changed); }
+                if let Some(eb) = else_branch { add_candidate_ints(eb, ints, banned, changed); }
+            }
+            Stmt::While { body, .. } | Stmt::Loop { body, .. } => add_candidate_ints(body, ints, banned, changed),
+            Stmt::AttemptHandle { try_body, handle_body, .. } => {
+                add_candidate_ints(try_body, ints, banned, changed);
+                add_candidate_ints(handle_body, ints, banned, changed);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn infer_unboxed_ints(body: &[Stmt], params: &[ParamSpec], globals: &HashSet<String>) -> HashSet<String> {
+    let mut decl_counts = HashMap::new();
+    let mut banned: HashSet<String> = globals.clone();
+    for p in params {
+        let pn = match p { ParamSpec::Positional(s) => s, ParamSpec::NamedAlias { local_name, .. } => local_name };
+        banned.insert(pn.clone());
+    }
+    collect_decl_counts(body, &mut decl_counts, &mut banned);
+    for (name, count) in decl_counts {
+        if count != 1 { banned.insert(name); }
+    }
+
+    let mut ints = HashSet::new();
+    for _ in 0..8 {
+        let mut changed = false;
+        add_candidate_ints(body, &mut ints, &banned, &mut changed);
+        check_int_assignments(body, &ints, &mut banned, &mut changed);
+        for b in &banned {
+            if ints.remove(b) { changed = true; }
+        }
+        if !changed { break; }
+    }
+    ints
 }
 
 fn order_call_args<'a>(params: &[ParamSpec], args: &'a [CallArg]) -> Vec<Option<&'a Expr>> {
@@ -1080,37 +1233,18 @@ fn order_call_args<'a>(params: &[ParamSpec], args: &'a [CallArg]) -> Vec<Option<
 }
 
 fn c_escape_str(s: &str) -> String {
-    let mut out = String::new();
-    out.push(char::from(34));
-    let bytes = s.as_bytes();
-    for (i, &b) in bytes.iter().enumerate() {
+    let mut out = String::from("\"");
+    for b in s.bytes() {
         match b {
-            34 => { out.push(char::from(92)); out.push(char::from(34)); }
-            92 => { out.push(char::from(92)); out.push(char::from(92)); }
-            10 => { out.push(char::from(92)); out.push(chr_n()); }
-            13 => { out.push(char::from(92)); out.push(chr_r()); }
-            9  => { out.push(char::from(92)); out.push(chr_t()); }
-            32..=126 => out.push(b as char),
-            0  => {
-                let oct = bytes.get(i + 1).map(|&n| (48..=55).contains(&n)).unwrap_or(false);
-                out.push(char::from(92));
-                if oct { out.push_str("000"); } else { out.push(chr_zero()); }
-            }
-            other => {
-                let hx = bytes.get(i + 1).map(|&n| n.is_ascii_hexdigit()).unwrap_or(false);
-                out.push(char::from(92));
-                out.push(chr_x());
-                let _ = write!(out, "{other:02x}");
-                if hx { out.push(char::from(34)); out.push(chr_sp()); out.push(char::from(34)); }
-            }
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            0x20..=0x7E => out.push(b as char),
+            other => { let _ = write!(out, "\\x{other:02x}"); }
         }
     }
-    out.push(char::from(34));
+    out.push('"');
     out
 }
-fn chr_n() -> char { 110 as char }
-fn chr_r() -> char { 114 as char }
-fn chr_t() -> char { 116 as char }
-fn chr_x() -> char { 120 as char }
-fn chr_zero() -> char { 48 as char }
-fn chr_sp() -> char { 32 as char }

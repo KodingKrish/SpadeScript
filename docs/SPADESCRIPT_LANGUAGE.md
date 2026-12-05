@@ -319,3 +319,75 @@ Automatically generated and updated whenever SpadeScript finishes compiling.
 - **Syntax:** `define outer_fn[a] { ... }`
 - **Easy explanation:** Performs outer fn in the SpadeScript runtime/language.
 
+
+## Added Functions
+
+### `mango`
+
+- **Category:** Script Function
+- **Syntax:** `define mango[] { ... }`
+- **Easy explanation:** Performs mango in the SpadeScript runtime/language.
+
+
+## Added Functions
+
+### `add_via_helper`
+
+- **Category:** Script Function
+- **Syntax:** `define add_via_helper[a, b] { ... }`
+- **Easy explanation:** Performs add via helper in the SpadeScript runtime/language.
+
+### `is_even`
+
+- **Category:** Script Function
+- **Syntax:** `define is_even[n] { ... }`
+- **Easy explanation:** Performs is even in the SpadeScript runtime/language.
+
+### `is_odd`
+
+- **Category:** Script Function
+- **Syntax:** `define is_odd[n] { ... }`
+- **Easy explanation:** Performs is odd in the SpadeScript runtime/language.
+
+### `mul_one`
+
+- **Category:** Script Function
+- **Syntax:** `define mul_one[x] { ... }`
+- **Easy explanation:** Performs mul one in the SpadeScript runtime/language.
+
+
+## Added Functions
+
+### `dbl`
+
+- **Category:** Script Function
+- **Syntax:** `define dbl[self] { ... }`
+- **Easy explanation:** Performs dbl in the SpadeScript runtime/language.
+
+### `if_inner`
+
+- **Category:** Script Function
+- **Syntax:** `define if_inner[] { ... }`
+- **Easy explanation:** Performs if inner in the SpadeScript runtime/language.
+
+### `make_msg`
+
+- **Category:** Script Function
+- **Syntax:** `define make_msg[x] { ... }`
+- **Easy explanation:** Performs make msg in the SpadeScript runtime/language.
+
+### `nested_bottom`
+
+- **Category:** Script Function
+- **Syntax:** `define nested_bottom[] { ... }`
+- **Easy explanation:** Performs nested bottom in the SpadeScript runtime/language.
+
+
+## Added Functions
+
+### `bottom`
+
+- **Category:** Script Function
+- **Syntax:** `define bottom[] { ... }`
+- **Easy explanation:** Performs bottom in the SpadeScript runtime/language.
+

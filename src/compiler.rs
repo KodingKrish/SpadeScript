@@ -24,9 +24,34 @@ impl Compiler {
         }
     }
 
+    fn is_hoisted_decl(stmt: &Stmt) -> bool {
+        matches!(
+            stmt,
+            Stmt::DefineFn(_)
+                | Stmt::ClassDecl { .. }
+                | Stmt::SetDecl { .. }
+                | Stmt::EventDecl { .. }
+                | Stmt::NodeFigDecl(_)
+        )
+    }
+
+    fn compile_stmt_list(&mut self, stmts: &[Stmt], chunk: &mut Chunk) -> Result<(), SpadeError> {
+        for stmt in stmts {
+            if Self::is_hoisted_decl(stmt) {
+                self.compile_stmt(stmt, chunk)?;
+            }
+        }
+        for stmt in stmts {
+            if !Self::is_hoisted_decl(stmt) {
+                self.compile_stmt(stmt, chunk)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn compile(mut self, program: &Program) -> Result<CompiledModule, SpadeError> {
         let mut top_level = Chunk::new();
-        for stmt in &program.statements { self.compile_stmt(stmt, &mut top_level)?; }
+        self.compile_stmt_list(&program.statements, &mut top_level)?;
         top_level.emit(OpCode::Halt, 0, 0);
         Ok(CompiledModule { top_level: Arc::new(top_level), entry_func: self.entry_func, functions: self.functions, classes: self.classes, sets: self.sets, events: self.events })
     }
@@ -73,7 +98,7 @@ impl Compiler {
         if was_labeled { self.labeled_depth += 1; }
         if needs_scope { chunk.emit(OpCode::PushBlockScope { label }, span.line, span.col); self.current_scope_depth += 1; }
         if self.in_fast_fn { self.local_scopes.push(HashMap::new()); }
-        for s in stmts { self.compile_stmt(s, chunk)?; }
+        self.compile_stmt_list(stmts, chunk)?;
         if self.in_fast_fn { self.local_scopes.pop(); }
         if needs_scope { self.current_scope_depth -= 1; chunk.emit(OpCode::PopBlockScope, span.line, span.col); }
         if was_labeled { self.labeled_depth -= 1; }
@@ -257,7 +282,7 @@ impl Compiler {
                     ec.emit(OpCode::Return(None), expr.span().line, expr.span().col);
                     case_exprs.push(Arc::new(ec));
                     let mut bc = Chunk::new();
-                    for s in body { self.compile_stmt(s, &mut bc)?; }
+                    self.compile_stmt_list(body, &mut bc)?;
                     self.in_fast_fn = saved_fast;
                     let nc = bc.add_const(Constant::Null);
                     bc.emit(OpCode::LoadConst(nc), span.line, span.col);
@@ -370,7 +395,7 @@ impl Compiler {
                 chunk.emit(OpCode::PushBlockScope { label: None }, span.line, span.col);
                 self.current_scope_depth += 1;
                 if self.in_fast_fn { self.local_scopes.push(HashMap::new()); }
-                for s in try_body { self.compile_stmt(s, chunk)?; }
+                self.compile_stmt_list(try_body, chunk)?;
                 if self.in_fast_fn { self.local_scopes.pop(); }
                 self.current_scope_depth -= 1;
                 chunk.emit(OpCode::PopBlockScope, span.line, span.col);
@@ -379,7 +404,7 @@ impl Compiler {
                 chunk.patch_jump(push_try_ip, chunk.code.len());
                 self.current_scope_depth += 1;
                 if self.in_fast_fn { self.local_scopes.push(HashMap::new()); }
-                for s in handle_body { self.compile_stmt(s, chunk)?; }
+                self.compile_stmt_list(handle_body, chunk)?;
                 if self.in_fast_fn { self.local_scopes.pop(); }
                 self.current_scope_depth -= 1;
                 chunk.emit(OpCode::PopBlockScope, span.line, span.col);
@@ -390,7 +415,7 @@ impl Compiler {
                 let saved_fast = self.in_fast_fn;
                 self.in_fast_fn = false;
                 let mut ev_chunk = Chunk::new();
-                for s in body { self.compile_stmt(s, &mut ev_chunk)?; }
+                self.compile_stmt_list(body, &mut ev_chunk)?;
                 self.in_fast_fn = saved_fast;
                 let nc = ev_chunk.add_const(Constant::Null);
                 ev_chunk.emit(OpCode::LoadConst(nc), span.line, span.col);
@@ -448,7 +473,7 @@ impl Compiler {
 
         let mut fn_chunk = Chunk::new();
         if decl.subfunctions.is_empty() {
-            for s in &decl.body { self.compile_stmt(s, &mut fn_chunk)?; }
+            self.compile_stmt_list(&decl.body, &mut fn_chunk)?;
         } else {
             let mut end_jumps = Vec::new();
             for sf in &decl.subfunctions {
@@ -461,7 +486,7 @@ impl Compiler {
                 end_jumps.push(fn_chunk.emit(OpCode::Jump(0), sf.span.line, sf.span.col));
                 fn_chunk.patch_jump(jf, fn_chunk.code.len());
             }
-            for s in &decl.body { self.compile_stmt(s, &mut fn_chunk)?; }
+            self.compile_stmt_list(&decl.body, &mut fn_chunk)?;
             let end_ip = fn_chunk.code.len();
             for ej in end_jumps { fn_chunk.patch_jump(ej, end_ip); }
         }
