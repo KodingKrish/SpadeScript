@@ -124,16 +124,8 @@ impl Parser {
         ) || matches!(tok, TokenKind::Ident(s) if s == "NodeFig")
     }
 
-    fn is_standalone_attr_name(name: &str) -> bool {
-        matches!(
-            name,
-            "ExportGroup"
-                | "ExportSubgroup"
-                | "Tool"
-                | "GlobalClass"
-                | "Icon"
-                | "Category"
-        )
+    fn is_standalone_attr_name(_name: &str) -> bool {
+        true
     }
 
     fn try_parse_single_attribute(&mut self) -> Result<Option<Attribute>, SpadeError> {
@@ -190,7 +182,6 @@ impl Parser {
         let next_kind = &self.peek().kind;
         if Self::is_attr_follower_token(next_kind)
             || Self::is_standalone_attr_name(&name)
-                && matches!(next_kind, TokenKind::Semi | TokenKind::Eof)
         {
             return Ok(Some(Attribute { name, args, span }));
         }
@@ -213,9 +204,7 @@ impl Parser {
             while matches!(&self.peek().kind, TokenKind::Semi) {
                 self.advance();
             }
-            if attrs.len() == 1 && Self::is_standalone_attr_name(&attrs[0].name)
-                && !Self::is_attr_follower_token(&self.peek().kind)
-            {
+            if !Self::is_attr_follower_token(&self.peek().kind) {
                 return Ok(Stmt::AttributeDirective(attrs.into_iter().next().unwrap()));
             }
             let mut stmt = self.parse_stmt_inner()?;
