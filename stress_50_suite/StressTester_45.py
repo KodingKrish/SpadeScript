@@ -30,7 +30,7 @@ def main():
         sys.exit(2)
 
     cases = [
-        ("case_a", "write[\"a\x00b\"]"),
+        ("case_a", f'write["a{chr(0)}b"]'),
         ("case_b", "write[\"clean\"];"),
     ]
 

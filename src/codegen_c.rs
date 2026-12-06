@@ -190,7 +190,7 @@ static inline bool ss_truthy(SSVal v) {
         case SS_BOOL: return v.as.b;
         case SS_INT: return v.as.i != 0;
         case SS_FLOAT: return v.as.f != 0.0;
-        case SS_STR: return v.as.s[0] != '\0';
+        case SS_STR: return v.str_len > 0;
         case SS_RAW: return v.as.raw->len > 0;
         case SS_LIST: return v.as.list->len > 0;
         case SS_DIC: return v.as.dic->len > 0;
@@ -283,7 +283,7 @@ static inline bool ss_eq_bool(SSVal a, SSVal b) {
     if (a.tag == SS_FLOAT && b.tag == SS_FLOAT) return a.as.f == b.as.f;
     if (a.tag == SS_INT && b.tag == SS_FLOAT) return (double)a.as.i == b.as.f;
     if (a.tag == SS_FLOAT && b.tag == SS_INT) return a.as.f == (double)b.as.i;
-    if (a.tag == SS_STR && b.tag == SS_STR) return strcmp(a.as.s, b.as.s) == 0;
+    if (a.tag == SS_STR && b.tag == SS_STR) return a.str_len == b.str_len && (a.str_len == 0 || memcmp(a.as.s, b.as.s, a.str_len) == 0);
     if (a.tag == SS_BOOL && b.tag == SS_BOOL) return a.as.b == b.as.b;
     if (a.tag == SS_NULL && b.tag == SS_NULL) return true;
     return false;
@@ -327,8 +327,7 @@ static inline SSVal ss_index(SSVal obj, SSVal idx) {
     if (obj.tag == SS_STR && idx.tag == SS_INT) {
         int64_t i = idx.as.i;
         if (i < 0 || (size_t)i >= obj.str_len) ss_throw("String index out of bounds");
-        char b[2] = { obj.as.s[i], '\0' };
-        return ss_str(b);
+        return ss_str_len(&obj.as.s[i], 1);
     }
     ss_throw("Value not indexable"); return ss_null();
 }
@@ -622,7 +621,7 @@ impl CCodegen {
                 }
                 Stmt::ProgramInit { name, body, label, span } => {
                     self.entry_name = Some(name.clone());
-                    init_decl = Some(FnDecl { visibility: Visibility::Public, name, params: Vec::new(), body, subfunctions: Vec::new(), label, span });
+                    init_decl = Some(FnDecl { visibility: Visibility::Public, name, params: Vec::new(), body, subfunctions: Vec::new(), label, span , attributes: Vec::new()});
                 }
                 Stmt::VarDecl { ref name, .. } => {
                     self.globals.insert(name.clone());
@@ -981,7 +980,7 @@ impl CCodegen {
                 let mut acc = "ss_str(\"\")".to_string();
                 for p in parts {
                     let rhs = match p {
-                        FStrPart::Text(t) => format!("ss_str({})", c_escape_str(t)),
+                        FStrPart::Text(t) => format!("ss_str_len({}, {}ULL)", c_escape_str(t), t.len()),
                         FStrPart::Interp(e) => format!("ss_cast_str({})", self.emit_expr(e)?),
                     };
                     acc = format!("ss_add({acc}, {rhs})");
@@ -1242,6 +1241,7 @@ fn c_escape_str(s: &str) -> String {
             b'\r' => out.push_str("\\r"),
             b'\t' => out.push_str("\\t"),
             0x20..=0x7E => out.push(b as char),
+            0x00 => out.push_str("\\000"),
             other => { let _ = write!(out, "\\x{other:02x}"); }
         }
     }

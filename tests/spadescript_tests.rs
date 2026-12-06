@@ -337,3 +337,24 @@ fn test_aot_unboxed_and_arena() {
     assert_eq!(lines, vec!["frame_499", "5050"]);
     let _ = fs::remove_dir_all(&tmp);
 }
+#[test]
+fn test_attributes_ignored_and_exported() {
+    let src = r#"
+        [ExportGroup["Movement Settings"]]
+        [Export] var speed = [5];
+        [Tool]
+        define tick_move[x] {
+            return[x + speed];
+        };
+        write[tick_move[10]];
+    "#;
+    let host = run_source_captured(src, vec![], None).expect("attribute script failed");
+    assert_eq!(host.output, vec!["15"]);
+
+    let toks = spadescript::lexer::Lexer::new(src).tokenize().unwrap();
+    let prog = spadescript::parser::Parser::new(toks).parse_program().unwrap();
+    let json = spadescript::extract_attributes_json(&prog);
+    assert!(json.contains("\"ExportGroup\""));
+    assert!(json.contains("\"Export\""));
+    assert!(json.contains("\"Tool\""));
+}

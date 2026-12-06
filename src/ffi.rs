@@ -269,3 +269,31 @@ pub extern "C" fn ss_vm_free(vm: *mut SpadeVmHandle) {
         }
     }));
 }
+
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_get_metadata_json(src: *const c_char) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(src_str) = (unsafe { cstr_to_string(src) }) else {
+            return ptr::null_mut();
+        };
+        let Ok(tokens) = crate::lexer::Lexer::new(&src_str).tokenize() else {
+            return ptr::null_mut();
+        };
+        let Ok(program) = crate::parser::Parser::new(tokens).parse_program() else {
+            return ptr::null_mut();
+        };
+        let json = crate::extract_attributes_json(&program);
+        CString::new(json.replace('\0', "")).map(|c| c.into_raw()).unwrap_or(ptr::null_mut())
+    }))
+    .unwrap_or(ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_string_free(p: *mut c_char) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !p.is_null() {
+            unsafe { drop(CString::from_raw(p)); }
+        }
+    }));
+}

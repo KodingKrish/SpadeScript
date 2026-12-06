@@ -122,6 +122,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             })
         }
+        "metadata" => {
+            let src = fs::read_to_string(&input_path).map_err(|e| {
+                SpadeError::compile(format!("Failed to read \'{}\': {e}", input_path.display()), None)
+            })?;
+            let toks = spadescript::lexer::Lexer::new(&src).tokenize()?;
+            let prog = spadescript::parser::Parser::new(toks).parse_program()?;
+            println!("{}", spadescript::extract_attributes_json(&prog));
+            Ok(())
+        }
         "check" => {
             let src = fs::read_to_string(&input_path).map_err(|e| {
                 SpadeError::compile(format!("Failed to read '{}': {e}", input_path.display()), None)
