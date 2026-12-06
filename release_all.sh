@@ -14,6 +14,15 @@ BIN_NAME="${BIN_NAME:-spadescript}"
 REPO="${GITHUB_REPO:-KodingKrish/SpadeScript}"
 VERSION="${1:-}"
 
+if [[ -z "$VERSION" && -x "./next_release_ver.sh" ]]; then
+  NEXT_TAG="$(./next_release_ver.sh | awk -F': ' '/Next available release version:/ {print $2; exit}')"
+  if [[ -n "$NEXT_TAG" ]]; then
+    NEXT_VER="${NEXT_TAG#v}"
+    sed -i -E "0,/^version = \".*\"/s//version = \"${NEXT_VER}\"/" Cargo.toml
+    echo "[info] Auto-selected ${NEXT_TAG} and synced Cargo.toml"
+  fi
+fi
+
 if [[ -z "$VERSION" ]]; then
   VERSION="$(awk -F'"' '/^version[[:space:]]*=/ { print $2; exit }' Cargo.toml)"
 fi
