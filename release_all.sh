@@ -2,14 +2,16 @@
 set -euo pipefail
 
 # ==============================================================================
-# release_all.sh — Cross-compile SpadeScript for Linux, Windows & macOS,
-# package release archives, push to Git, and publish a GitHub Release.
+# release_all.sh — Cross-compile SpadeScript for Linux & Windows, package
+# release archives + SHA256SUMS.txt, push branch & tag to GitHub, and publish
+# the GitHub Release via REST API.
 # ==============================================================================
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$REPO_ROOT"
 
 BIN_NAME="${BIN_NAME:-spadescript}"
+REPO="${GITHUB_REPO:-KodingKrish/SpadeScript}"
 VERSION="${1:-}"
 
 if [[ -z "$VERSION" ]]; then
@@ -71,7 +73,6 @@ build_and_pack() {
   [[ -f "README.md" ]] && cp "README.md" "$stage_dir/"
   [[ -f "LICENSE" ]] && cp "LICENSE" "$stage_dir/"
 
-  # Also include shared library if produced alongside binary
   for lib in "target/$target/release/lib${BIN_NAME}.so" \
              "target/$target/release/${BIN_NAME}.dll" \
              "target/$target/release/lib${BIN_NAME}.dylib"; do
@@ -97,7 +98,7 @@ for entry in "${TARGETS[@]}"; do
   build_and_pack "$label" "$target" "$ext"
 done
 
-# Generate checksums if any archives were created
+# Generate checksums only for archives that actually exist
 shopt -s nullglob
 archives=("$DIST_DIR"/*.tar.gz "$DIST_DIR"/*.zip)
 shopt -u nullglob
@@ -113,17 +114,51 @@ if [[ ${#archives[@]} -gt 0 ]]; then
   echo "[ok] Wrote SHA256SUMS.txt"
 fi
 
-# Git commit, tag & push
-echo ""
-echo "=== Pushing Git changes & tag $TAG ==="
+# Prompt and sanitize GitHub PAT cleanly
+if [[ -z "${GH_PAT:-}" ]]; then
+  read -r -s -p "Enter GitHub PAT: " GH_PAT
+  echo ""
+fi
+GH_PAT="$(printf '%s' "$GH_PAT" | tr -d '[:space:]')"
+
+if [[ -z "$GH_PAT" ]]; then
+  echo "[error] GH_PAT is empty; cannot authenticate with GitHub." >&2
+  exit 1
+fi
+
+AUTH_CODE="$(curl -sS -o /dev/null -w "%{http_code}" \
+  -H "Authorization: Bearer ${GH_PAT}" \
+  -H "Accept: application/vnd.github+json" \
+  https://api.github.com/user)"
+
+if [[ "$AUTH_CODE" != "200" ]]; then
+  echo "[error] GitHub token authentication failed (HTTP $AUTH_CODE). Check token value/scopes and retry." >&2
+  exit 1
+fi
+echo "[ok] GitHub PAT verified (HTTP 200)."
+
+# Commit, tag, and push to GitHub using PAT (and scrub token from origin URL on exit)
+BRANCH="$(git rev-parse --abbrev-ref HEAD)"
+REMOTE_HOST="github.com/${REPO}.git"
+ORIG_REMOTE="$(git remote get-url origin 2>/dev/null || echo "https://${REMOTE_HOST}")"
+CLEAN_REMOTE="https://${REMOTE_HOST}"
+
+cleanup_remote() {
+  git remote set-url origin "$ORIG_REMOTE" >/dev/null 2>&1 || true
+}
+trap cleanup_remote EXIT
+
+git config user.name "${GIT_USER_NAME:-KodingKrish}"
+git config user.email "${GIT_USER_EMAIL:-KodingKrish@users.noreply.github.com}"
+
 git add -A
 if ! git diff --cached --quiet; then
   git commit -m "Release $TAG"
 else
-  echo "[info] No unstaged/staged changes to commit."
+  echo "[info] No staged changes to commit."
 fi
 
-BRANCH="$(git rev-parse --abbrev-ref HEAD)"
+git remote set-url origin "https://KodingKrish:${GH_PAT}@${REMOTE_HOST}"
 git push -u origin "$BRANCH"
 
 if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
@@ -133,31 +168,49 @@ else
 fi
 git push origin "$TAG"
 
-# Publish GitHub Release if gh CLI is available
-if command -v gh >/dev/null 2>&1; then
-  echo ""
-  echo "=== Creating GitHub Release $TAG ==="
-  assets=()
-  for f in "$DIST_DIR"/*.tar.gz "$DIST_DIR"/*.zip "$DIST_DIR"/SHA256SUMS.txt; do
-    [[ -f "$f" ]] && assets+=("$f")
-  done
+# Create or fetch GitHub Release and upload assets
+RESP_FILE="$(mktemp)"
+trap 'rm -f "$RESP_FILE"; cleanup_remote' EXIT
 
-  if gh release view "$TAG" >/dev/null 2>&1; then
-    if [[ ${#assets[@]} -gt 0 ]]; then
-      gh release upload "$TAG" "${assets[@]}" --clobber
-    fi
-    echo "[ok] Updated existing GitHub Release $TAG"
-  else
-    if [[ ${#assets[@]} -gt 0 ]]; then
-      gh release create "$TAG" "${assets[@]}" --title "$TAG" --notes "Release $TAG"
-    else
-      gh release create "$TAG" --title "$TAG" --notes "Release $TAG"
-    fi
-    echo "[ok] Created GitHub Release $TAG"
-  fi
-else
-  echo "[info] 'gh' CLI not found; pushed tag $TAG. Create the GitHub Release manually or via CI."
+HTTP_CODE="$(curl -sS -o "$RESP_FILE" -w "%{http_code}" -X POST \
+  -H "Authorization: Bearer ${GH_PAT}" \
+  -H "Accept: application/vnd.github+json" \
+  "https://api.github.com/repos/${REPO}/releases" \
+  -d "{\"tag_name\":\"${TAG}\",\"name\":\"${TAG}\",\"body\":\"Release ${TAG}\"}")"
+
+if [[ "$HTTP_CODE" = "422" ]]; then
+  HTTP_CODE="$(curl -sS -o "$RESP_FILE" -w "%{http_code}" \
+    -H "Authorization: Bearer ${GH_PAT}" \
+    -H "Accept: application/vnd.github+json" \
+    "https://api.github.com/repos/${REPO}/releases/tags/${TAG}")"
 fi
 
+if [[ "$HTTP_CODE" != "200" && "$HTTP_CODE" != "201" ]]; then
+  echo "[error] Failed to create/fetch release $TAG (HTTP $HTTP_CODE):" >&2
+  cat "$RESP_FILE" >&2
+  echo "" >&2
+  exit 1
+fi
+
+UPLOAD_URL="$(python3 -c 'import json, sys; data = json.load(open(sys.argv[1])); print(data["upload_url"].split("{")[0])' "$RESP_FILE")"
+
+shopt -s nullglob
+assets=("$DIST_DIR"/*.tar.gz "$DIST_DIR"/*.zip "$DIST_DIR"/SHA256SUMS.txt)
+shopt -u nullglob
+
+for asset in "${assets[@]}"; do
+  [[ -f "$asset" ]] || continue
+  fname="$(basename "$asset")"
+  echo "Uploading $fname..."
+  curl -fsSL -X POST \
+    -H "Authorization: Bearer ${GH_PAT}" \
+    -H "Accept: application/vnd.github+json" \
+    -H "Content-Type: application/octet-stream" \
+    --data-binary @"$asset" \
+    "${UPLOAD_URL}?name=${fname}" >/dev/null
+  echo "[ok] Uploaded $fname"
+done
+
+git remote set-url origin "$CLEAN_REMOTE"
 echo ""
 echo "=== DONE ($TAG) ==="
