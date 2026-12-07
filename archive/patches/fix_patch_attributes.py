@@ -1,199 +1,136 @@
 #!/usr/bin/env python3
-"""
-fix_patch_attributes.py — Updates patch_attributes.py in place so all AST,
-TokenKind, and struct pattern/literal sites compile cleanly, then runs it.
-"""
-
+import subprocess
+import sys
 from pathlib import Path
 
 p = Path("patch_attributes.py")
 txt = p.read_text(encoding="utf-8")
 
-# 1. Fix patch_ast(): deduplicate Attribute if already present or avoid double #[derive]
-old_patch_ast = '''def patch_ast() -> None:
+old_ast_fn = '''def patch_ast() -> None:
     ap = ROOT / "src" / "ast.rs"
     txt = ap.read_text(encoding="utf-8").replace("\\r\\n", "\\n")
     if "pub struct Attribute" in txt:
         print("  [skip] src/ast.rs already has Attribute")
         return
 
-    attr_struct = """#[derive(Debug, Clone, PartialEq)]
-pub struct Attribute {
-    pub name: String,
-    pub args: Vec<CallArg>,
-    pub span: Span,
-}
+    attr_def = """#[derive(Debug, Clone, PartialEq)]
+pub struct Attribute { pub name: String, pub args: Vec<CallArg>, pub span: Span }
 
-"""
-    if "pub struct Program" in txt:
-        txt = txt.replace("pub struct Program", attr_struct + "pub struct Program", 1)
-    else:
-        txt = attr_struct + txt
+#[derive(Debug, Clone, PartialEq)]
+pub struct Program"""
+    if "#[derive(Debug, Clone, PartialEq)]\\npub struct Program" not in txt:
+        raise RuntimeError("Missing Program anchor in src/ast.rs")
+    txt = txt.replace("#[derive(Debug, Clone, PartialEq)]\\npub struct Program", attr_def, 1)
 
+    stmt_anchor = "pub enum Stmt {"
+    if stmt_anchor not in txt:
+        raise RuntimeError("Missing Stmt anchor in src/ast.rs")
     txt = txt.replace(
-        "pub enum Stmt {",
-        "pub enum Stmt {\\n    AttributeDirective(Attribute),",
+        stmt_anchor,
+        "pub enum Stmt {\\n    AttributeDirective(Attribute),\\n    Attributed { attributes: Vec<Attribute>, inner: Box<Stmt> },",
         1,
     )
-    txt = txt.replace(
-        "pub struct FnDecl {",
-        "pub struct FnDecl {\\n    pub attributes: Vec<Attribute>,",
-        1,
-    )
-
-    # Add optional attributes field on VarDecl, ClassDecl, EventDecl if present
-    txt = re.sub(
-        r"(VarDecl\\s*\\{)",
-        r"\\1\\n        attributes: Vec<Attribute>,",
-        txt,
-        count=1,
-    )
-    txt = re.sub(
-        r"(ClassDecl\\s*\\{)",
-        r"\\1\\n        attributes: Vec<Attribute>,",
-        txt,
-        count=1,
-    )
-    txt = re.sub(
-        r"(EventDecl\\s*\\{)",
-        r"\\1\\n        attributes: Vec<Attribute>,",
-        txt,
-        count=1,
-    )
-
     ap.write_text(txt, encoding="utf-8")
-    print("  [ok]   src/ast.rs: added Attribute AST node & declaration fields")'''
+    print("  [ok]   src/ast.rs: added Attribute, Stmt::AttributeDirective, Stmt::Attributed")'''
 
-new_patch_ast = '''def patch_ast() -> None:
+new_ast_fn = '''def patch_ast() -> None:
     ap = ROOT / "src" / "ast.rs"
     txt = ap.read_text(encoding="utf-8").replace("\\r\\n", "\\n")
+    changed = False
+
     if "pub struct Attribute" not in txt:
-        attr_struct = """#[derive(Debug, Clone, PartialEq)]
-pub struct Attribute {
-    pub name: String,
-    pub args: Vec<CallArg>,
-    pub span: Span,
-}
+        attr_def = """#[derive(Debug, Clone, PartialEq)]
+pub struct Attribute { pub name: String, pub args: Vec<CallArg>, pub span: Span }
 
-"""
-        if "pub struct Program" in txt:
-            txt = txt.replace("pub struct Program", attr_struct + "pub struct Program", 1)
-        else:
-            txt = attr_struct + txt
+#[derive(Debug, Clone, PartialEq)]
+pub struct Program"""
+        if "#[derive(Debug, Clone, PartialEq)]\\npub struct Program" not in txt:
+            raise RuntimeError("Missing Program anchor in src/ast.rs")
+        txt = txt.replace("#[derive(Debug, Clone, PartialEq)]\\npub struct Program", attr_def, 1)
+        changed = True
 
-    # Collapse any accidental duplicate #[derive(...)] lines directly above `pub struct Attribute`
-    txt = re.sub(
-        r"(?m)^(#\\[derive\\([^\\n]+\\)\\]\\n)+(#\\[derive\\([^\\n]+\\)\\]\\npub struct Attribute)",
-        r"\\2",
-        txt,
+    stmt_anchor = "pub enum Stmt {"
+    if stmt_anchor not in txt:
+        raise RuntimeError("Missing Stmt anchor in src/ast.rs")
+    if "AttributeDirective(" not in txt:
+        txt = txt.replace(stmt_anchor, "pub enum Stmt {\\n    AttributeDirective(Attribute),", 1)
+        changed = True
+    if "Attributed {" not in txt:
+        txt = txt.replace(stmt_anchor, "pub enum Stmt {\\n    Attributed { attributes: Vec<Attribute>, inner: Box<Stmt> },", 1)
+        changed = True
+
+    if changed:
+        ap.write_text(txt, encoding="utf-8")
+        print("  [ok]   src/ast.rs: ensured Attribute, AttributeDirective, and Attributed")
+    else:
+        print("  [skip] src/ast.rs already has Attribute + Attributed")'''
+
+old_comp_fn = '''def patch_compiler() -> None:
+    cp = ROOT / "src" / "compiler.rs"
+    txt = cp.read_text(encoding="utf-8").replace("\\r\\n", "\\n")
+    if "Stmt::AttributeDirective" in txt:
+        print("  [skip] src/compiler.rs already handles attributes")
+        return
+
+    # Unwrap Stmt::Attributed inside is_hoisted_decl
+    if "fn is_hoisted_decl(stmt: &Stmt) -> bool {" in txt:
+        txt = txt.replace(
+            "    fn is_hoisted_decl(stmt: &Stmt) -> bool {\\n        matches!(",
+            "    fn is_hoisted_decl(stmt: &Stmt) -> bool {\\n        if let Stmt::Attributed { inner, .. } = stmt { return Self::is_hoisted_decl(inner); }\\n        matches!(",
+            1,
+        )
+
+    # Ignore AttributeDirective and compile inner for Attributed
+    stmt_anchor = "    fn compile_stmt(&mut self, stmt: &Stmt, chunk: &mut Chunk) -> Result<(), SpadeError> {\\n        match stmt {"
+    if stmt_anchor not in txt:
+        raise RuntimeError("Missing compile_stmt anchor in src/compiler.rs")
+    txt = txt.replace(
+        stmt_anchor,
+        stmt_anchor
+        + "\\n            Stmt::AttributeDirective(_) => {}\\n"
+        + "            Stmt::Attributed { inner, .. } => return self.compile_stmt(inner, chunk),",
+        1,
     )
+    cp.write_text(txt, encoding="utf-8")
+    print("  [ok]   src/compiler.rs: ignored attributes at runtime")'''
 
-    if "AttributeDirective(Attribute)" not in txt:
-        txt = txt.replace("pub enum Stmt {", "pub enum Stmt {\\n    AttributeDirective(Attribute),", 1)
+new_comp_fn = '''def patch_compiler() -> None:
+    cp = ROOT / "src" / "compiler.rs"
+    txt = cp.read_text(encoding="utf-8").replace("\\r\\n", "\\n")
+    if "Stmt::Attributed" in txt:
+        print("  [skip] src/compiler.rs already handles Stmt::Attributed")
+        return
 
-    for struct_hdr in (
-        "pub struct FnDecl {",
-        "VarDecl {",
-        "ClassDecl {",
-        "EventDecl {",
-    ):
-        # Only add `attributes: Vec<Attribute>,` if not already present inside that block
-        m = re.search(re.escape(struct_hdr) + r".*?\\n\\}", txt, flags=re.DOTALL)
-        if m and "attributes: Vec<Attribute>" not in m.group(0):
-            txt = txt.replace(struct_hdr, struct_hdr + "\\n    pub attributes: Vec<Attribute>," if struct_hdr.startswith("pub struct") else struct_hdr + "\\n        attributes: Vec<Attribute>,", 1)
-
-    ap.write_text(txt, encoding="utf-8")
-    print("  [ok]   src/ast.rs: ensured clean Attribute AST node & declaration fields")'''
-
-assert old_patch_ast in txt, "old_patch_ast not found"
-txt = txt.replace(old_patch_ast, new_patch_ast, 1)
-
-# 2. Fix TokenKind names in patch_parser() and add `attributes: Vec::new()` on struct literals
-old_kw_block = '''            | TokenKind::KwVar
-                | TokenKind::KwLock
-                | TokenKind::KwDefine
-                | TokenKind::KwClass
-                | TokenKind::KwEvent
-                | TokenKind::KwPrivate
-                | TokenKind::KwPublic
-                | TokenKind::KwGlobal
-                | TokenKind::KwNodeFig'''
-
-new_kw_block = '''            | TokenKind::Var
-                | TokenKind::Lock
-                | TokenKind::Define
-                | TokenKind::Class
-                | TokenKind::Event
-                | TokenKind::Private
-                | TokenKind::Public
-                | TokenKind::Global'''
-
-assert old_kw_block in txt, "old_kw_block not found"
-txt = txt.replace(old_kw_block, new_kw_block, 1)
-
-# 3. Ensure patch_compiler_and_codegen() and patch_parser() update missing `attributes` patterns/literals
-old_verify_call = "        patch_tests()"
-new_patch_chain = '''        patch_tests()
-        patch_struct_fields_across_src()'''
-
-assert old_verify_call in txt, "old_verify_call not found"
-txt = txt.replace(old_verify_call, new_patch_chain, 1)
-
-struct_fixer_fn = '''
-def patch_struct_fields_across_src() -> None:
-    for rel in ("src/compiler.rs", "src/parser.rs", "src/codegen_c.rs"):
-        fp = ROOT / rel
-        if not fp.is_file():
-            continue
-        s = fp.read_text(encoding="utf-8").replace("\\r\\n", "\\n")
-        orig = s
-
-        # Add `..` or `attributes: _` to existing VarDecl / ClassDecl / EventDecl patterns without `attributes`
-        s = re.sub(
-            r"(Stmt::VarDecl\\s*\\{)([^}]*?)(\\})",
-            lambda m: m.group(0) if ("attributes" in m.group(2) or ".." in m.group(2))
-            else (
-                m.group(1) + m.group(2) + ("," if not m.group(2).rstrip().endswith(",") else "") + " attributes: Vec::new()" + m.group(3)
-                if ":" in m.group(2)
-                else m.group(1) + m.group(2) + ("," if not m.group(2).rstrip().endswith(",") else "") + " .." + m.group(3)
-            ),
-            s,
-        )
-        s = re.sub(
-            r"(Stmt::ClassDecl\\s*\\{)([^}]*?)(\\})",
-            lambda m: m.group(0) if ("attributes" in m.group(2) or ".." in m.group(2))
-            else (
-                m.group(1) + m.group(2) + ("," if not m.group(2).rstrip().endswith(",") else "") + " attributes: Vec::new()" + m.group(3)
-                if ":" in m.group(2)
-                else m.group(1) + m.group(2) + ("," if not m.group(2).rstrip().endswith(",") else "") + " .." + m.group(3)
-            ),
-            s,
-        )
-        s = re.sub(
-            r"(Stmt::EventDecl\\s*\\{)([^}]*?)(\\})",
-            lambda m: m.group(0) if ("attributes" in m.group(2) or ".." in m.group(2))
-            else (
-                m.group(1) + m.group(2) + ("," if not m.group(2).rstrip().endswith(",") else "") + " attributes: Vec::new()" + m.group(3)
-                if ":" in m.group(2)
-                else m.group(1) + m.group(2) + ("," if not m.group(2).rstrip().endswith(",") else "") + " .." + m.group(3)
-            ),
-            s,
-        )
-        # Add `attributes: Vec::new(),` to FnDecl literals missing it
-        s = re.sub(
-            r"((?:FnDecl\\s*\\{)(?:[^}]*?)\\bspan\\b[^}]*?)(\\})",
-            lambda m: m.group(0) if "attributes" in m.group(1)
-            else m.group(1) + ("," if not m.group(1).rstrip().endswith(",") else "") + " attributes: Vec::new()" + m.group(2),
-            s,
+    if "fn is_hoisted_decl" in txt:
+        txt = re.sub(
+            r"(fn is_hoisted_decl\\s*\\(\\s*stmt\\s*:\\s*&Stmt\\s*\\)\\s*->\\s*bool\\s*\\{)",
+            r"\\1\\n        if let Stmt::Attributed { inner, .. } = stmt { return Self::is_hoisted_decl(inner); }",
+            txt,
+            count=1,
         )
 
-        if s != orig:
-            fp.write_text(s, encoding="utf-8")
-            print(f"  [ok]   {rel}: updated FnDecl/Stmt `attributes` fields")
-'''
+    add_arms = "\\n            Stmt::Attributed { inner, .. } => return self.compile_stmt(inner, chunk),"
+    if "Stmt::AttributeDirective" not in txt:
+        add_arms = "\\n            Stmt::AttributeDirective(_) => {}" + add_arms
 
-txt = txt.replace("def verify() -> None:", struct_fixer_fn + "\ndef verify() -> None:", 1)
+    txt, n = re.subn(
+        r"(fn compile_stmt\\s*\\(&mut self,\\s*stmt:\\s*&Stmt,\\s*chunk:\\s*&mut Chunk\\)\\s*->\\s*Result<\\(\\),\\s*SpadeError>\\s*\\{\\s*match\\s+stmt\\s*\\{)",
+        r"\\1" + add_arms,
+        txt,
+        count=1,
+    )
+    if n != 1:
+        raise RuntimeError("Missing compile_stmt anchor in src/compiler.rs")
+    cp.write_text(txt, encoding="utf-8")
+    print("  [ok]   src/compiler.rs: handled Stmt::Attributed (ignored at runtime)")'''
 
-compile(txt, str(p), "exec")
-p.write_text(txt, encoding="utf-8")
-print("[ok] fix_patch_attributes.py updated patch_attributes.py cleanly.")
+if old_ast_fn not in txt:
+    raise RuntimeError("Could not locate patch_ast in patch_attributes.py")
+if old_comp_fn not in txt:
+    raise RuntimeError("Could not locate patch_compiler in patch_attributes.py")
+
+updated = txt.replace(old_ast_fn, new_ast_fn, 1).replace(old_comp_fn, new_comp_fn, 1)
+compile(updated, str(p), "exec")
+p.write_text(updated, encoding="utf-8")
+print("[ok] Updated patch_attributes.py cleanly. Running it now...\n")
+sys.exit(subprocess.run([sys.executable, str(p)]).returncode)

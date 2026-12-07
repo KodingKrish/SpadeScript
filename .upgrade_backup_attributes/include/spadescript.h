@@ -38,6 +38,8 @@ double ss_vm_get_global_f64(const SpadeVmHandle *vm, const char *name, double de
 
 const char *ss_vm_last_error(const SpadeVmHandle *vm);
 void ss_vm_free(SpadeVmHandle *vm);
+char *ss_get_metadata_json(const char *src);
+void ss_string_free(char *ptr);
 
 #ifdef __cplusplus
 }

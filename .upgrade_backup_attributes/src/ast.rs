@@ -19,6 +19,12 @@ impl ValueType {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct Attribute {
+    pub name: String,
+    pub args: Vec<CallArg>,
+    pub span: Span,
+}
+
 pub struct Program { pub statements: Vec<Stmt> }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -42,6 +48,7 @@ pub enum NodeFigItem {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FnDecl {
+    pub attributes: Vec<Attribute>,
     pub visibility: Visibility, pub name: String, pub params: Vec<ParamSpec>,
     pub body: Vec<Stmt>, pub subfunctions: Vec<SubFnBlock>, pub label: Option<String>, pub span: Span,
 }
@@ -53,7 +60,9 @@ pub enum AssignTarget {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Stmt {
+    AttributeDirective(Attribute),
     VarDecl {
+        attributes: Vec<Attribute>,
         visibility: Visibility, locked: bool, name: String, forced_type: Option<ValueType>,
         init: Option<Expr>, label: Option<String>, span: Span,
     },
@@ -69,9 +78,11 @@ pub enum Stmt {
     Return { value: Option<Expr>, ret_type: Option<ValueType>, span: Span },
     ProgramInit { name: String, body: Vec<Stmt>, label: Option<String>, span: Span },
     GetImport { module: String, alias: Option<String>, span: Span },
-    ClassDecl { visibility: Visibility, name: String, params: Vec<String>, methods: Vec<FnDecl>, span: Span },
+    ClassDecl {
+        attributes: Vec<Attribute>, visibility: Visibility, name: String, params: Vec<String>, methods: Vec<FnDecl>, span: Span },
     AttemptHandle { try_body: Vec<Stmt>, err_var: String, handle_body: Vec<Stmt>, span: Span },
-    EventDecl { visibility: Visibility, name: String, body: Vec<Stmt>, span: Span },
+    EventDecl {
+        attributes: Vec<Attribute>, visibility: Visibility, name: String, body: Vec<Stmt>, span: Span },
     RunEvent { name: String, span: Span },
     LabelAssign { visibility: Visibility, label: String, target_var: Option<String>, init: Option<Expr>, span: Span },
     NodeFigDecl(NodeFigDef),

@@ -120,7 +120,7 @@ impl Compiler {
 
     fn compile_stmt(&mut self, stmt: &Stmt, chunk: &mut Chunk) -> Result<(), SpadeError> {
         match stmt {
-            Stmt::VarDecl { visibility, locked, name, forced_type, init, label, span } => {
+            Stmt::VarDecl { visibility, locked, name, forced_type, init, label, span , attributes: _} => {
                 match init {
                     Some(expr) => self.compile_expr(expr, chunk)?,
                     None => match forced_type {
@@ -322,7 +322,7 @@ impl Compiler {
                 chunk.emit(OpCode::Return(*ret_type), span.line, span.col);
             }
             Stmt::ProgramInit { name, body, label, span } => {
-                let decl = FnDecl { visibility: Visibility::Public, name: name.clone(), params: Vec::new(), body: body.clone(), subfunctions: Vec::new(), label: label.clone(), span: *span };
+                let decl = FnDecl { visibility: Visibility::Public, name: name.clone(), params: Vec::new(), body: body.clone(), subfunctions: Vec::new(), label: label.clone(), span: *span , attributes: Vec::new()};
                 let fn_idx = self.compile_fn_proto(&decl)?;
                 if name == "initalize" || name == "initialize" || self.entry_func.is_none() { self.entry_func = Some(fn_idx); }
                 let c = chunk.add_const(Constant::FuncRef(fn_idx));
@@ -351,7 +351,7 @@ impl Compiler {
                     subfunctions: Vec::new(),
                     label: None,
                     span: *span,
-                };
+                 attributes: Vec::new()};
                 let fn_idx = self.compile_fn_proto(&decl)?;
                 let c = chunk.add_const(Constant::FuncRef(fn_idx));
                 chunk.emit(OpCode::LoadConst(c), span.line, span.col);
@@ -381,7 +381,7 @@ impl Compiler {
                 chunk.emit(OpCode::Call { pos_argc, named_keys }, span.line, span.col);
                 chunk.emit(OpCode::Pop, span.line, span.col);
             }
-            Stmt::ClassDecl { visibility, name, params, methods, span } => {
+            Stmt::ClassDecl { visibility, name, params, methods, span , attributes: _} => {
                 let mut compiled_methods = Vec::with_capacity(methods.len());
                 for m in methods { compiled_methods.push((m.name.clone(), self.compile_fn_proto(m)?)); }
                 let cls_idx = self.classes.len();
@@ -411,7 +411,7 @@ impl Compiler {
                 chunk.emit(OpCode::PopBlockScope, span.line, span.col);
                 chunk.patch_jump(skip_catch, chunk.code.len());
             }
-            Stmt::EventDecl { visibility, name, body, span } => {
+            Stmt::EventDecl { visibility, name, body, span , attributes: _} => {
                 let _ = visibility;
                 let saved_fast = self.in_fast_fn;
                 self.in_fast_fn = false;
@@ -428,6 +428,7 @@ impl Compiler {
                 chunk.emit(OpCode::DeclareVar { name: name.clone(), visibility: Visibility::Public, locked: false, forced_type: None }, span.line, span.col);
             }
             Stmt::RunEvent { name, span } => { chunk.emit(OpCode::RunEvent(name.clone()), span.line, span.col); }
+            Stmt::AttributeDirective(_) => {},
             Stmt::LabelAssign { visibility, label, target_var, init, span } => {
                 if let Some(tvar) = target_var {
                     let c = chunk.add_const(Constant::Null);
@@ -751,10 +752,10 @@ fn compile_nodefig_to_fn(nf: &NodeFigDef) -> FnDecl {
     for item in &nf.items {
         if let NodeFigItem::VarNode { name, ty, label } = item {
             if !name.is_empty() && declared_vars.insert(name.clone()) {
-                body.push(Stmt::VarDecl { visibility: Visibility::Private, locked: false, name: name.clone(), forced_type: *ty, init: ty.map(|t| Expr::TypeDefault(t, sp)), label: label.clone(), span: sp });
+                body.push(Stmt::VarDecl { visibility: Visibility::Private, locked: false, name: name.clone(), forced_type: *ty, init: ty.map(|t| Expr::TypeDefault(t, sp)), label: label.clone(), span: sp , attributes: Vec::new()});
             }
             if let Some(lbl) = label && declared_vars.insert(lbl.clone()) {
-                body.push(Stmt::VarDecl { visibility: Visibility::Private, locked: false, name: lbl.clone(), forced_type: *ty, init: ty.map(|t| Expr::TypeDefault(t, sp)), label: None, span: sp });
+                body.push(Stmt::VarDecl { visibility: Visibility::Private, locked: false, name: lbl.clone(), forced_type: *ty, init: ty.map(|t| Expr::TypeDefault(t, sp)), label: None, span: sp , attributes: Vec::new()});
             }
         }
     }
@@ -765,8 +766,8 @@ fn compile_nodefig_to_fn(nf: &NodeFigDef) -> FnDecl {
                 let lbl_name = label.clone().unwrap_or_else(|| "__math_node".to_string());
                 let mode_var = format!("_mode_{lbl_name}");
                 let val_var = format!("_val_{lbl_name}");
-                body.push(Stmt::VarDecl { visibility: Visibility::Private, locked: false, name: mode_var.clone(), forced_type: None, init: Some(mode.clone()), label: None, span: sp });
-                body.push(Stmt::VarDecl { visibility: Visibility::Private, locked: false, name: val_var.clone(), forced_type: None, init: Some(Expr::Binary { left: Box::new(in1.clone()), op: BinaryOp::Add, right: Box::new(in2.clone()), span: sp }), label: None, span: sp });
+                body.push(Stmt::VarDecl { visibility: Visibility::Private, locked: false, name: mode_var.clone(), forced_type: None, init: Some(mode.clone()), label: None, span: sp , attributes: Vec::new()});
+                body.push(Stmt::VarDecl { visibility: Visibility::Private, locked: false, name: val_var.clone(), forced_type: None, init: Some(Expr::Binary { left: Box::new(in1.clone()), op: BinaryOp::Add, right: Box::new(in2.clone()), span: sp }), label: None, span: sp , attributes: Vec::new()});
                 let mk = |mstr: &str, bop: BinaryOp| -> (Option<Expr>, Vec<Stmt>) {
                     let cond = Expr::Binary { left: Box::new(Expr::Ident(mode_var.clone(), sp)), op: BinaryOp::Eq, right: Box::new(Expr::Str(mstr.into(), sp)), span: sp };
                     let calc = Expr::Binary { left: Box::new(in1.clone()), op: bop, right: Box::new(in2.clone()), span: sp };
@@ -777,13 +778,13 @@ fn compile_nodefig_to_fn(nf: &NodeFigDef) -> FnDecl {
                     else_branch: None, label: None, span: sp,
                 });
                 let dic_val = Expr::DicLit(vec![(Expr::Str("output".into(), sp), Expr::Ident(val_var.clone(), sp))], sp);
-                body.push(Stmt::VarDecl { visibility: Visibility::Private, locked: false, name: lbl_name, forced_type: None, init: Some(dic_val), label: None, span: sp });
+                body.push(Stmt::VarDecl { visibility: Visibility::Private, locked: false, name: lbl_name, forced_type: None, init: Some(dic_val), label: None, span: sp , attributes: Vec::new()});
                 if let Some(ov) = out_var {
                     if declared_vars.contains(ov) {
                         body.push(Stmt::Assign { target: AssignTarget::Var(ov.clone()), value: Expr::Ident(val_var, sp), span: sp });
                     } else {
                         declared_vars.insert(ov.clone());
-                        body.push(Stmt::VarDecl { visibility: Visibility::Private, locked: false, name: ov.clone(), forced_type: None, init: Some(Expr::Ident(val_var, sp)), label: None, span: sp });
+                        body.push(Stmt::VarDecl { visibility: Visibility::Private, locked: false, name: ov.clone(), forced_type: None, init: Some(Expr::Ident(val_var, sp)), label: None, span: sp , attributes: Vec::new()});
                     }
                 }
             }
@@ -793,5 +794,5 @@ fn compile_nodefig_to_fn(nf: &NodeFigDef) -> FnDecl {
     }
     let ret_dic = Expr::DicLit(vec![(Expr::Str("output".into(), sp), Expr::DicLit(out_entries, sp))], sp);
     body.push(Stmt::Return { value: Some(ret_dic), ret_type: None, span: sp });
-    FnDecl { visibility: nf.visibility, name: nf.name.clone(), params: nf.inputs.iter().map(|s| ParamSpec::Positional(s.clone())).collect(), body, subfunctions: Vec::new(), label: None, span: sp }
+    FnDecl { visibility: nf.visibility, name: nf.name.clone(), params: nf.inputs.iter().map(|s| ParamSpec::Positional(s.clone())).collect(), body, subfunctions: Vec::new(), label: None, span: sp , attributes: Vec::new()}
 }

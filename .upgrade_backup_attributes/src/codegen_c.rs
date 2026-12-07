@@ -621,7 +621,7 @@ impl CCodegen {
                 }
                 Stmt::ProgramInit { name, body, label, span } => {
                     self.entry_name = Some(name.clone());
-                    init_decl = Some(FnDecl { visibility: Visibility::Public, name, params: Vec::new(), body, subfunctions: Vec::new(), label, span });
+                    init_decl = Some(FnDecl { visibility: Visibility::Public, name, params: Vec::new(), body, subfunctions: Vec::new(), label, span , attributes: Vec::new()});
                 }
                 Stmt::VarDecl { ref name, .. } => {
                     self.globals.insert(name.clone());

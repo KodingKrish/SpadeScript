@@ -158,9 +158,18 @@ impl Parser {
             while !matches!(&self.peek().kind, k if std::mem::discriminant(k) == std::mem::discriminant(&close_kind))
                 && !matches!(&self.peek().kind, TokenKind::Eof)
             {
-                let expr = self.parse_expr()?;
-                args.push(CallArg::Positional(expr));
-                if matches!(&self.peek().kind, TokenKind::Comma) {
+                let is_named = matches!(&self.peek().kind, TokenKind::Ident(_))
+                    && self.peek_at(1).is_some_and(|t| t.kind == TokenKind::Colon);
+                if is_named {
+                    let (key, _) = self.expect_ident()?;
+                    self.expect(TokenKind::Colon)?;
+                    let value = self.parse_expr()?;
+                    args.push(CallArg::Named { key, value });
+                } else {
+                    let expr = self.parse_expr()?;
+                    args.push(CallArg::Positional(expr));
+                }
+                if matches!(&self.peek().kind, TokenKind::Comma | TokenKind::Pipe) {
                     self.advance();
                 } else {
                     break;

@@ -138,7 +138,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             match compile_source(&src) {
                 Ok(_) => {
                     if json_flag {
-                        println!("{{\"ok\":true}}");
+                        let toks = spadescript::lexer::Lexer::new(&src).tokenize()?;
+                        let prog = spadescript::parser::Parser::new(toks).parse_program()?;
+                        println!("{}", spadescript::extract_attributes_json(&prog));
                     } else {
                         eprintln!("{green}    Checking{reset} {}", input_path.display());
                         eprintln!("{green}    Finished{reset} syntax and type check OK");

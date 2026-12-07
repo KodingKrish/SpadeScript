@@ -358,3 +358,30 @@ fn test_attributes_ignored_and_exported() {
     assert!(json.contains("\"Export\""));
     assert!(json.contains("\"Tool\""));
 }
+#[test]
+fn test_godot_csharp_style_attributes_metadata() {
+    let src = r#"
+        #region Editor Variables
+        [ExportGroup("Movement Settings")]
+        [Export] private var _baseSpeed[float] = [5.0];
+        [Export(hint: "range", min: 1.0, max: 5.0)] private var _sprintMultiplier[float] = [1.8];
+        [Export] public var _acceleration[float] = [15.0];
+        #endregion
+
+        write[_acceleration];
+    "#;
+    let host = run_source_captured(src, vec![], None).expect("attribute script failed");
+    assert_eq!(host.output, vec!["15"]);
+
+    let toks = spadescript::lexer::Lexer::new(src).tokenize().unwrap();
+    let prog = spadescript::parser::Parser::new(toks).parse_program().unwrap();
+    let json = spadescript::extract_attributes_json(&prog);
+    assert!(json.contains("\"ok\":true"));
+    assert!(json.contains("\"ExportGroup\""));
+    assert!(json.contains("\"group\":\"Movement Settings\""));
+    assert!(json.contains("\"name\":\"_baseSpeed\""));
+    assert!(json.contains("\"type\":\"float\""));
+    assert!(json.contains("\"visibility\":\"private\""));
+    assert!(json.contains("\"default\":5"));
+    assert!(json.contains("\"name\":\"_sprintMultiplier\""));
+}

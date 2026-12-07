@@ -109,7 +109,112 @@ impl Parser {
         Ok((None, None))
     }
 
+    fn is_attr_follower_token(tok: &TokenKind) -> bool {
+        matches!(
+            tok,
+            TokenKind::LBracket
+                | TokenKind::Var
+                | TokenKind::Lock
+                | TokenKind::Define
+                | TokenKind::Class
+                | TokenKind::Event
+                | TokenKind::Private
+                | TokenKind::Public
+                | TokenKind::Global
+        ) || matches!(tok, TokenKind::Ident(s) if s == "NodeFig")
+    }
+
+    fn is_standalone_attr_name(_name: &str) -> bool {
+        true
+    }
+
+    fn try_parse_single_attribute(&mut self) -> Result<Option<Attribute>, SpadeError> {
+        let start_pos = self.pos;
+        let span = self.peek().span;
+        if !matches!(&self.peek().kind, TokenKind::LBracket) {
+            return Ok(None);
+        }
+        self.advance(); // '['
+        let name = match &self.peek().kind {
+            TokenKind::Ident(n) => {
+                let s = n.clone();
+                self.advance();
+                s
+            }
+            _ => {
+                self.pos = start_pos;
+                return Ok(None);
+            }
+        };
+
+        let mut args = Vec::new();
+        if matches!(&self.peek().kind, TokenKind::LParen | TokenKind::LBracket) {
+            let close_kind = if matches!(&self.peek().kind, TokenKind::LParen) {
+                TokenKind::RParen
+            } else {
+                TokenKind::RBracket
+            };
+            self.advance(); // '(' or '['
+            while !matches!(&self.peek().kind, k if std::mem::discriminant(k) == std::mem::discriminant(&close_kind))
+                && !matches!(&self.peek().kind, TokenKind::Eof)
+            {
+                let expr = self.parse_expr()?;
+                args.push(CallArg::Positional(expr));
+                if matches!(&self.peek().kind, TokenKind::Comma) {
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+            if !matches!(&self.peek().kind, k if std::mem::discriminant(k) == std::mem::discriminant(&close_kind)) {
+                self.pos = start_pos;
+                return Ok(None);
+            }
+            self.advance(); // ')' or ']'
+        }
+
+        if !matches!(&self.peek().kind, TokenKind::RBracket) {
+            self.pos = start_pos;
+            return Ok(None);
+        }
+        self.advance(); // outer ']'
+
+        let next_kind = &self.peek().kind;
+        if Self::is_attr_follower_token(next_kind)
+            || Self::is_standalone_attr_name(&name)
+        {
+            return Ok(Some(Attribute { name, args, span }));
+        }
+
+        self.pos = start_pos;
+        Ok(None)
+    }
+
+    fn parse_leading_attributes(&mut self) -> Result<Vec<Attribute>, SpadeError> {
+        let mut attrs = Vec::new();
+        while let Some(attr) = self.try_parse_single_attribute()? {
+            attrs.push(attr);
+        }
+        Ok(attrs)
+    }
+
     fn parse_stmt(&mut self) -> Result<Stmt, SpadeError> {
+        let attrs = self.parse_leading_attributes()?;
+        if !attrs.is_empty() {
+            while matches!(&self.peek().kind, TokenKind::Semi) {
+                self.advance();
+            }
+            if !Self::is_attr_follower_token(&self.peek().kind) {
+                return Ok(Stmt::AttributeDirective(attrs.into_iter().next().unwrap()));
+            }
+            let mut stmt = self.parse_stmt_inner()?;
+            attach_attributes_to_stmt(&mut stmt, attrs);
+            return Ok(stmt);
+        }
+        self.parse_stmt_inner()
+    }
+
+    fn parse_stmt_inner(&mut self) -> Result<Stmt, SpadeError> {
         let span = self.peek().span;
         let visibility = match self.peek().kind {
             TokenKind::Private => { self.advance(); Visibility::Private }
@@ -223,7 +328,7 @@ impl Parser {
             forced_type.map(|t| Expr::TypeDefault(t, span))
         };
         let (label, scope_vis) = self.parse_optional_label_with_scope()?;
-        Ok(Stmt::VarDecl { visibility: scope_vis.unwrap_or(visibility), locked, name, forced_type, init, label, span })
+        Ok(Stmt::VarDecl { visibility: scope_vis.unwrap_or(visibility), locked, name, forced_type, init, label, span , attributes: Vec::new()})
     }
 
     fn expect_ident_or_null(&mut self) -> Result<(String, Span), SpadeError> {
@@ -371,7 +476,7 @@ impl Parser {
             let sbody = self.parse_block()?;
             subfunctions.push(SubFnBlock { name: sname, body: sbody, span: s_span });
         }
-        Ok(FnDecl { visibility, name, params, body, subfunctions, label, span })
+        Ok(FnDecl { visibility, name, params, body, subfunctions, label, span , attributes: Vec::new()})
     }
 
     fn parse_return(&mut self, span: Span) -> Result<Stmt, SpadeError> {
@@ -545,7 +650,7 @@ impl Parser {
             self.skip_semis();
         }
         self.expect(TokenKind::RBrace)?;
-        Ok(Stmt::ClassDecl { visibility, name, params, methods, span })
+        Ok(Stmt::ClassDecl { visibility, name, params, methods, span , attributes: Vec::new()})
     }
 
     fn parse_attempt_handle(&mut self, span: Span) -> Result<Stmt, SpadeError> {
@@ -566,9 +671,9 @@ impl Parser {
             self.expect(TokenKind::RBracket)?;
             n
         } else { self.expect_ident()?.0 };
-        if self.peek().kind == TokenKind::LBrace { Ok(Stmt::EventDecl { visibility, name, body: self.parse_block()?, span }) }
+        if self.peek().kind == TokenKind::LBrace { Ok(Stmt::EventDecl { visibility, name, body: self.parse_block()?, span , attributes: Vec::new()}) }
         else if visibility == Visibility::Default { Ok(Stmt::RunEvent { name, span }) }
-        else { Ok(Stmt::EventDecl { visibility, name, body: Vec::new(), span }) }
+        else { Ok(Stmt::EventDecl { visibility, name, body: Vec::new(), span , attributes: Vec::new()}) }
     }
 
     fn parse_label_assign(&mut self, visibility: Visibility, span: Span) -> Result<Stmt, SpadeError> {
@@ -1071,5 +1176,16 @@ impl Parser {
         }
         if !text_buf.is_empty() || parts.is_empty() { parts.push(FStrPart::Text(text_buf)); }
         Ok(parts)
+    }
+}
+
+
+fn attach_attributes_to_stmt(stmt: &mut Stmt, attrs: Vec<Attribute>) {
+    match stmt {
+        Stmt::VarDecl { attributes, .. } => attributes.extend(attrs),
+        Stmt::DefineFn(fn_decl) => fn_decl.attributes.extend(attrs),
+        Stmt::ClassDecl { attributes, .. } => attributes.extend(attrs),
+        Stmt::EventDecl { attributes, .. } => attributes.extend(attrs),
+        _ => {}
     }
 }
