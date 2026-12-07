@@ -2,15 +2,21 @@
 set -euo pipefail
 
 # ==============================================================================
-# release_all.sh — Cross-compile SpadeScript for Linux & Windows, package
-# release archives + SHA256SUMS.txt, push branch & tag to GitHub, and publish
-# the GitHub Release via REST API.
+# release_all.sh — Cross-compile SpadeScript for Linux & Windows, stage into
+# for_built/SpadeScript/{binary,libraries,tools,deps}, package release
+# archives + SHA256SUMS.txt, push branch & tag to GitHub, and publish the
+# GitHub Release via REST API.
 # ==============================================================================
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$REPO_ROOT"
 
 BIN_NAME="${BIN_NAME:-spadescript}"
+PKG_ROOT_NAME="SpadeScript"
+FOR_BUILT_DIR="${FOR_BUILT_DIR:-$REPO_ROOT/for_built}"
+LIBS_SRC_DIR="${LIBS_SRC_DIR:-$REPO_ROOT/libraries}"
+TOOLS_SRC_DIR="${TOOLS_SRC_DIR:-$REPO_ROOT/tools}"
+DEPS_SRC_DIR="${DEPS_SRC_DIR:-$REPO_ROOT/deps}"
 REPO="${GITHUB_REPO:-KodingKrish/SpadeScript}"
 VERSION="${1:-}"
 
@@ -32,8 +38,9 @@ if [[ -z "$VERSION" ]]; then
 fi
 [[ "$VERSION" == v* ]] && TAG="$VERSION" || TAG="v$VERSION"
 
+BUILT_TAG_DIR="$FOR_BUILT_DIR/$TAG"
 DIST_DIR="$REPO_ROOT/dist/$TAG"
-mkdir -p "$DIST_DIR"
+mkdir -p "$BUILT_TAG_DIR" "$DIST_DIR"
 
 # Target definitions: "label|rust_target|exe_suffix"
 TARGETS=(
@@ -48,6 +55,15 @@ ensure_target() {
   fi
   echo "[info] Installing Rust target $target..."
   rustup target add "$target" || return 1
+}
+
+copy_dir_contents() {
+  local src="$1"
+  local dst="$2"
+  mkdir -p "$dst"
+  if [[ -d "$src" ]] && [[ -n "$(ls -A "$src" 2>/dev/null)" ]]; then
+    cp -a "$src/." "$dst/"
+  fi
 }
 
 build_and_pack() {
@@ -73,31 +89,51 @@ build_and_pack() {
     return 0
   fi
 
-  local stage_dir="$DIST_DIR/${BIN_NAME}-${TAG}-${label}"
-  rm -rf "$stage_dir"
-  mkdir -p "$stage_dir"
+  local bundle_parent="$BUILT_TAG_DIR/${BIN_NAME}-${TAG}-${label}"
+  local app_dir="$bundle_parent/${PKG_ROOT_NAME}"
+  rm -rf "$bundle_parent"
+  mkdir -p "$app_dir/libraries" "$app_dir/tools" "$app_dir/deps"
 
-  cp "$out_bin" "$stage_dir/"
-  [[ -f "include/spadescript.h" ]] && cp "include/spadescript.h" "$stage_dir/"
-  [[ -f "README.md" ]] && cp "README.md" "$stage_dir/"
-  [[ -f "LICENSE" ]] && cp "LICENSE" "$stage_dir/"
+  # 1. Compiled executable inside for_built/<TAG>/.../SpadeScript/
+  cp "$out_bin" "$app_dir/${PKG_ROOT_NAME}${ext}"
+
+  # 2. Libraries pulled from the repo's libraries/ folder (e.g. ssmath, mathimaitons)
+  if [[ -d "$LIBS_SRC_DIR" ]]; then
+    copy_dir_contents "$LIBS_SRC_DIR" "$app_dir/libraries"
+    echo "[ok] Copied libraries from $LIBS_SRC_DIR -> $app_dir/libraries"
+  else
+    echo "[warn] Libraries directory '$LIBS_SRC_DIR' not found; leaving $app_dir/libraries empty."
+  fi
+
+  # 3. Tools folder ("the other stuff")
+  if [[ -d "$TOOLS_SRC_DIR" ]]; then
+    copy_dir_contents "$TOOLS_SRC_DIR" "$app_dir/tools"
+    echo "[ok] Copied tools from $TOOLS_SRC_DIR -> $app_dir/tools"
+  fi
+
+  # 4. Deps folder ("the other stuff" + headers + shared libs)
+  copy_dir_contents "$DEPS_SRC_DIR" "$app_dir/deps"
+  [[ -f "include/spadescript.h" ]] && cp "include/spadescript.h" "$app_dir/deps/"
 
   for lib in "target/$target/release/lib${BIN_NAME}.so" \
              "target/$target/release/${BIN_NAME}.dll" \
              "target/$target/release/lib${BIN_NAME}.dylib"; do
-    [[ -f "$lib" ]] && cp "$lib" "$stage_dir/"
+    [[ -f "$lib" ]] && cp "$lib" "$app_dir/deps/"
   done
+
+  [[ -f "README.md" ]] && cp "README.md" "$bundle_parent/"
+  [[ -f "LICENSE" ]] && cp "LICENSE" "$bundle_parent/"
 
   if [[ "$label" == windows-* ]]; then
     if command -v zip >/dev/null 2>&1; then
-      (cd "$DIST_DIR" && zip -qr "${BIN_NAME}-${TAG}-${label}.zip" "${BIN_NAME}-${TAG}-${label}")
+      (cd "$BUILT_TAG_DIR" && zip -qr "$DIST_DIR/${BIN_NAME}-${TAG}-${label}.zip" "${BIN_NAME}-${TAG}-${label}")
       echo "[ok] Packaged $DIST_DIR/${BIN_NAME}-${TAG}-${label}.zip"
     else
-      (cd "$DIST_DIR" && tar -czf "${BIN_NAME}-${TAG}-${label}.tar.gz" "${BIN_NAME}-${TAG}-${label}")
+      (cd "$BUILT_TAG_DIR" && tar -czf "$DIST_DIR/${BIN_NAME}-${TAG}-${label}.tar.gz" "${BIN_NAME}-${TAG}-${label}")
       echo "[ok] Packaged $DIST_DIR/${BIN_NAME}-${TAG}-${label}.tar.gz (zip not installed)"
     fi
   else
-    (cd "$DIST_DIR" && tar -czf "${BIN_NAME}-${TAG}-${label}.tar.gz" "${BIN_NAME}-${TAG}-${label}")
+    (cd "$BUILT_TAG_DIR" && tar -czf "$DIST_DIR/${BIN_NAME}-${TAG}-${label}.tar.gz" "${BIN_NAME}-${TAG}-${label}")
     echo "[ok] Packaged $DIST_DIR/${BIN_NAME}-${TAG}-${label}.tar.gz"
   fi
 }
