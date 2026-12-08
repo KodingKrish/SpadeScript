@@ -30,7 +30,8 @@ pub enum OpCode {
     PrepopulateLabelMembers { label: String, keys: Vec<String> },
     PushBlockScope { label: Option<String> }, PopBlockScope,
     GetField(String), SetField(String), SetIndex,
-    Add, Sub, Mul, Div, Mod, Eq, Neq, Lt, Gt, Lte, Gte, And, Or, Not, Neg,
+    Add, Sub, Mul, Div, Mod, Pow, In, NotIn, Eq, Neq, Lt, Gt, Lte, Gte, And, Or, Not, Neg,
+    GetFieldSafe(String), Assert, Dbg { line: usize, col: usize },
     Call { pos_argc: usize, named_keys: Vec<String> },
     Call0, Call1, Call2,
     IncLocal(usize, i64),
@@ -345,6 +346,10 @@ fn write_op(op: &OpCode, buf: &mut Vec<u8>) {
         OpCode::VarOverwrite(s) => { buf.push(72); write_str(s, buf); }
         OpCode::LoadApiRoot => buf.push(73),
         OpCode::AttachBlock { ev_idx } => { buf.push(74); write_u64(*ev_idx as u64, buf); }
+        OpCode::Pow => buf.push(75), OpCode::In => buf.push(76), OpCode::NotIn => buf.push(77),
+        OpCode::GetFieldSafe(s) => { buf.push(78); write_str(s, buf); }
+        OpCode::Assert => buf.push(79),
+        OpCode::Dbg { line, col } => { buf.push(80); write_u64(*line as u64, buf); write_u64(*col as u64, buf); }
     }
 }
 
@@ -471,6 +476,10 @@ fn read_op(r: &mut ByteReader<'_>) -> Result<OpCode, SpadeError> {
         72 => OpCode::VarOverwrite(r.read_str()?),
         73 => OpCode::LoadApiRoot,
         74 => OpCode::AttachBlock { ev_idx: r.read_usize()? },
+        75 => OpCode::Pow, 76 => OpCode::In, 77 => OpCode::NotIn,
+        78 => OpCode::GetFieldSafe(r.read_str()?),
+        79 => OpCode::Assert,
+        80 => OpCode::Dbg { line: r.read_usize()?, col: r.read_usize()? },
         other => return Err(SpadeError::compile(format!("Unknown opcode byte {other}"), None)),
     })
 }

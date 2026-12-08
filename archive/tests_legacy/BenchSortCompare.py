@@ -23,7 +23,16 @@ import tempfile
 import time
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
+
+def find_project_root() -> Path:
+    cur = Path(__file__).resolve().parent
+    for cand in (cur, *cur.parents):
+        if (cand / "Cargo.toml").is_file() and (cand / "src").is_dir():
+            return cand
+    return cur
+
+
+ROOT = find_project_root()
 
 SPADE_SORT_LIB = """
 define copy_list[src] {
@@ -621,7 +630,6 @@ def print_comparison_chart(results: list[tuple[str, dict[str, float]]], n: int) 
         print(row)
     print("-" * len(header))
 
-    # Relative ASCII bar chart (log-scaled or linear-normalized total time)
     fastest = min(t for _, t in totals) or 1e-6
     max_t = max(t for _, t in totals) or 1.0
     print("\n=== TOTAL TIME BAR CHART (5 algorithms combined, lower = faster) ===")

@@ -51,20 +51,19 @@ impl ListData {
     }
 
     #[inline]
+    pub fn resolve_idx(len: usize, idx: i64) -> Result<usize, SpadeError> {
+        let r = if idx < 0 { (len as i64) + idx } else { idx };
+        if r < 0 || (r as usize) >= len {
+            return Err(SpadeError::runtime(format!("List index {idx} out of bounds")));
+        }
+        Ok(r as usize)
+    }
+
+    #[inline]
     pub fn get_checked(&self, idx: i64) -> Result<Value, SpadeError> {
         match self {
-            ListData::Ints(v) => {
-                if idx < 0 || (idx as usize) >= v.len() {
-                    return Err(SpadeError::runtime(format!("List index {idx} out of bounds")));
-                }
-                Ok(Value::Int(v[idx as usize]))
-            }
-            ListData::Mixed(v) => {
-                if idx < 0 || (idx as usize) >= v.len() {
-                    return Err(SpadeError::runtime(format!("List index {idx} out of bounds")));
-                }
-                Ok(v[idx as usize].clone())
-            }
+            ListData::Ints(v) => Ok(Value::Int(v[Self::resolve_idx(v.len(), idx)?])),
+            ListData::Mixed(v) => Ok(v[Self::resolve_idx(v.len(), idx)?].clone()),
         }
     }
 
@@ -72,10 +71,8 @@ impl ListData {
     pub fn set_checked(&mut self, idx: i64, val: Value) -> Result<(), SpadeError> {
         match (self, val) {
             (ListData::Ints(v), Value::Int(x)) => {
-                if idx < 0 || (idx as usize) >= v.len() {
-                    return Err(SpadeError::runtime(format!("List index {idx} out of bounds")));
-                }
-                v[idx as usize] = x;
+                let u = Self::resolve_idx(v.len(), idx)?;
+                v[u] = x;
                 Ok(())
             }
             (this @ ListData::Ints(_), non_int) => {
@@ -83,10 +80,8 @@ impl ListData {
                 this.set_checked(idx, non_int)
             }
             (ListData::Mixed(v), val) => {
-                if idx < 0 || (idx as usize) >= v.len() {
-                    return Err(SpadeError::runtime(format!("List index {idx} out of bounds")));
-                }
-                v[idx as usize] = val;
+                let u = Self::resolve_idx(v.len(), idx)?;
+                v[u] = val;
                 Ok(())
             }
         }
@@ -362,6 +357,7 @@ pub enum Value {
     Object(Rc<RefCell<ObjectInstance>>), Namespace(Rc<RefCell<NamespaceData>>),
     Function(usize), Class(usize), Set(usize), Event(usize), Builtin(BuiltinKind),
     BoundMethod(Rc<(Value, MethodTarget)>), Task(TaskHandle), Range(i64, i64),
+    NativeCallable(Rc<String>), NativeNamespace(Rc<String>),
 }
 
 impl Value {
@@ -373,7 +369,7 @@ impl Value {
             Value::Namespace(_) => "namespace", Value::Function(_) => "function",
             Value::Class(_) => "class", Value::Set(_) => "set", Value::Event(_) => "event",
             Value::Builtin(_) => "builtin", Value::BoundMethod(_) => "method",
-            Value::Task(_) => "task", Value::Range(_, _) => "range",
+            Value::Task(_) => "task", Value::Range(_, _) => "range", Value::NativeCallable(_) => "native_fn", Value::NativeNamespace(_) => "native_ns",
         }
     }
     pub fn matches_type(&self, ty: ValueType) -> bool {
@@ -428,6 +424,8 @@ impl Value {
             Value::BoundMethod(_) => "<bound method>".into(),
             Value::Task(_) => "<branch task>".into(),
             Value::Range(a, b) => format!("<from {a} to {b}>"),
+            Value::NativeCallable(n) => format!("<native {n}>"),
+            Value::NativeNamespace(n) => format!("<ns {n}>"),
         }
     }
     pub fn spade_eq(&self, other: &Value) -> bool {
@@ -510,6 +508,8 @@ pub trait HostIo {
     fn pause(&mut self);
     fn query_key(&self, _key: &str, _query: &str) -> bool { false }
     fn query_mouse(&self, _axis: &str) -> i64 { 0 }
+    fn has_native(&self) -> bool { false }
+    fn call_native(&mut self, _name: &str, _args: &[Value]) -> Option<Result<Value, SpadeError>> { None }
 }
 
 pub struct StdHostIo;
@@ -947,6 +947,9 @@ impl<'a, H: HostIo> Vm<'a, H> {
                         },
                         OpCode::Mul => match (self.stack.pop(), self.stack.pop()) {
                             (Some(Value::Int(y)), Some(Value::Int(x))) => self.stack.push(Value::Int(x.checked_mul(y).ok_or_else(|| SpadeError::runtime("Integer overflow in '*'"))?)),
+                            (Some(Value::Int(n)), Some(Value::Str(s))) | (Some(Value::Str(s)), Some(Value::Int(n))) => {
+                                self.stack.push(Value::Str(Rc::new(s.repeat(n.max(0) as usize))));
+                            }
                             (Some(b), Some(a)) => self.binary_num_vals(a, b, i64::checked_mul, |x, y| x * y)?,
                             _ => return Err(SpadeError::runtime("VM stack underflow")),
                         },
@@ -1041,7 +1044,13 @@ impl<'a, H: HostIo> Vm<'a, H> {
                 }
             })();
 
-            if let Err(err) = loop_res {
+            if let Err(mut err) = loop_res {
+                if err.span.is_none()
+                    && let Some(sp) = chunk.source_map.get(ip.saturating_sub(1))
+                    && sp.line > 0
+                {
+                    err.span = Some(crate::span::Span::new(sp.line, sp.col, 0, 1));
+                }
                 if self.try_stack.last().is_some_and(|tf| tf.frame_depth > min_depth) {
                     let tf = self.try_stack.pop().unwrap();
                     while self.frames.len() > tf.frame_depth {
@@ -1467,6 +1476,40 @@ impl<'a, H: HostIo> Vm<'a, H> {
                 self.try_stack.push(TryFrame { frame_depth: f, scope_depth: s, catch_ip: *catch_ip, err_var: err_var.clone() });
             }
             OpCode::PopTry => { self.try_stack.pop(); }
+            OpCode::Pow => {
+                let b = self.pop_val()?; let a = self.pop_val()?;
+                let res = match (a, b) {
+                    (Value::Int(x), Value::Int(y)) if y >= 0 => Value::Int(x.saturating_pow(y as u32)),
+                    (x, y) => Value::Float(as_float(&x)?.powf(as_float(&y)?)),
+                };
+                self.stack.push(res);
+            }
+            OpCode::In | OpCode::NotIn => {
+                let col = self.pop_val()?; let item = self.pop_val()?;
+                let found = match col {
+                    Value::List(l) => l.borrow().find_pos_eq(&item).is_some(),
+                    Value::Dic(d) => { let k = item.to_spade_string(); d.borrow().iter().any(|(dk, _)| dk == &k) }
+                    Value::Str(s) => s.contains(&item.to_spade_string()),
+                    other => return Err(SpadeError::runtime(format!("'in' not supported for {}", other.type_name()))),
+                };
+                self.stack.push(Value::Bool(if matches!(op, OpCode::NotIn) { !found } else { found }));
+            }
+            OpCode::GetFieldSafe(field) => {
+                let obj = self.pop_val()?;
+                if matches!(obj, Value::Null) { self.stack.push(Value::Null); }
+                else { let v = self.get_field(obj, field)?; self.stack.push(v); }
+            }
+            OpCode::Assert => {
+                let msg = self.pop_val()?.to_spade_string();
+                let cond = self.pop_val()?;
+                if !cond.is_truthy() { return Err(SpadeError::runtime(format!("Assertion failed: {msg}"))); }
+            }
+            OpCode::Dbg { line, col } => {
+                let val = self.pop_val()?;
+                let msg = format!("[line {line}:{col}] dbg = {}", val.to_spade_string());
+                self.record_output(&msg);
+                self.stack.push(val);
+            }
             OpCode::Import(m) => self.exec_import(m, None)?,
             OpCode::ImportAs { module, alias } => self.exec_import(module, alias.as_deref())?,
             OpCode::RunEvent(ev_name) => {
@@ -1567,6 +1610,10 @@ impl<'a, H: HostIo> Vm<'a, H> {
             )))));
         }
         if let Some(b) = self.builtins.get(name) { return Ok(Value::Builtin(b.clone())); }
+        if self.host.get().has_native() {
+            if name.starts_with("__native_") { return Ok(Value::NativeCallable(Rc::new(name.to_string()))); }
+            if name == "GD" || name == "Godot" { return Ok(Value::NativeNamespace(Rc::new(name.to_string()))); }
+        }
         Err(SpadeError::runtime(format!("Undefined identifier '{name}'")))
     }
 
@@ -1619,7 +1666,20 @@ impl<'a, H: HostIo> Vm<'a, H> {
                 }
                 Err(SpadeError::runtime(format!("Class '{}' has no field/method '{field}'", cls.name)))
             }
-            Value::List(_) => {
+            Value::NativeNamespace(ns) => Ok(Value::NativeCallable(Rc::new(format!("{ns}.{field}")))),
+            Value::List(ref list_rc) => {
+                if matches!(field, "Count" | "count") {
+                    return Ok(Value::Int(list_rc.borrow().len() as i64));
+                }
+                if field.len() >= 2 && field.len() <= 3 && field.chars().all(|c| matches!(c, 'x' | 'y' | 'z' | 'X' | 'Y' | 'Z')) {
+                    let ld = list_rc.borrow();
+                    let mut out = Vec::with_capacity(field.len());
+                    for ch in field.chars() {
+                        let idx = match ch { 'x' | 'X' => 0, 'y' | 'Y' => 1, _ => 2 };
+                        out.push(ld.get_checked(idx)?);
+                    }
+                    return Ok(Value::List(Rc::new(RefCell::new(ListData::from_values(out)))));
+                }
                 if field == "list" {
                     let members = HashMap::from([
                         ("add".into(), Value::BoundMethod(Rc::new((obj.clone(), MethodTarget::Builtin(BuiltinKind::ListAdd))))),
@@ -1638,7 +1698,10 @@ impl<'a, H: HostIo> Vm<'a, H> {
                     }))));
                 }
                 let kind = match field {
-                    "add" | "append" => BuiltinKind::ListAdd, "pop" => BuiltinKind::ListPop,
+                    "add" | "append" | "Add" | "Append" | "Push" | "push" => BuiltinKind::ListAdd, "pop" => BuiltinKind::ListPop,
+                    "Contains" | "contains" => BuiltinKind::ListContains,
+                    "RemoveAt" | "remove_at" => BuiltinKind::ListRemove,
+                    "Sort" => BuiltinKind::ListSort, "Clear" => BuiltinKind::ListClear, "Len" => BuiltinKind::Len,
                     "remove" => BuiltinKind::ListRemove, "clear" => BuiltinKind::ListClear,
                     "sort" => BuiltinKind::ListSort, "len" | "length" => BuiltinKind::Len,
                     "insert" => BuiltinKind::List1BasedInsert,
@@ -1662,9 +1725,26 @@ impl<'a, H: HostIo> Vm<'a, H> {
                         callable_method: Some((Box::new(obj), BuiltinKind::Dic1BasedGet)),
                     }))))
                 }
-                "keys" => Ok(Value::BoundMethod(Rc::new((obj.clone(), MethodTarget::Builtin(BuiltinKind::DicKeys))))),
+                "keys" | "Keys" => Ok(Value::BoundMethod(Rc::new((obj.clone(), MethodTarget::Builtin(BuiltinKind::DicKeys))))),
+                "values" | "Values" => Ok(Value::BoundMethod(Rc::new((obj.clone(), MethodTarget::Builtin(BuiltinKind::DicValues))))),
+                "remove" | "Remove" => Ok(Value::BoundMethod(Rc::new((obj.clone(), MethodTarget::Builtin(BuiltinKind::DicRemove))))),
+                "ContainsKey" | "contains_key" | "Has" => Ok(Value::BoundMethod(Rc::new((obj.clone(), MethodTarget::Builtin(BuiltinKind::DicHas))))),
+                "Count" | "count" => Ok(Value::Int(d.borrow().len() as i64)),
                 "has" => Ok(Value::BoundMethod(Rc::new((obj.clone(), MethodTarget::Builtin(BuiltinKind::DicHas))))),
                 _ => d.borrow().iter().find(|(k, _)| k == field).map(|(_, v)| v.clone()).ok_or_else(|| SpadeError::runtime(format!("Dic has no key '{field}'"))),
+            },
+            Value::Str(ref s) => match field {
+                "Count" | "count" => Ok(Value::Int(s.chars().count() as i64)),
+                "Len" | "len" => Ok(Value::BoundMethod(Rc::new((obj.clone(), MethodTarget::Builtin(BuiltinKind::Len))))),
+                "Split" | "split" => Ok(Value::BoundMethod(Rc::new((obj.clone(), MethodTarget::Builtin(BuiltinKind::StrSplit))))),
+                "Trim" | "trim" => Ok(Value::BoundMethod(Rc::new((obj.clone(), MethodTarget::Builtin(BuiltinKind::StrTrim))))),
+                "Contains" | "contains" => Ok(Value::BoundMethod(Rc::new((obj.clone(), MethodTarget::Builtin(BuiltinKind::StrContains))))),
+                "Replace" | "replace" => Ok(Value::BoundMethod(Rc::new((obj.clone(), MethodTarget::Builtin(BuiltinKind::StrReplace))))),
+                "ToInt" | "to_int" => Ok(Value::BoundMethod(Rc::new((obj.clone(), MethodTarget::Builtin(BuiltinKind::StrToInt))))),
+                "ToFloat" | "to_float" => Ok(Value::BoundMethod(Rc::new((obj.clone(), MethodTarget::Builtin(BuiltinKind::StrToFloat))))),
+                "Upper" | "upper" => Ok(Value::BoundMethod(Rc::new((obj.clone(), MethodTarget::Builtin(BuiltinKind::StrUpper))))),
+                "Lower" | "lower" => Ok(Value::BoundMethod(Rc::new((obj.clone(), MethodTarget::Builtin(BuiltinKind::StrLower))))),
+                _ => Err(SpadeError::runtime(format!("Str has no method '{field}'"))),
             },
             other => Err(SpadeError::runtime(format!("Cannot access member '{field}' on {}", other.type_name()))),
         }
@@ -1706,6 +1786,15 @@ impl<'a, H: HostIo> Vm<'a, H> {
                 if pos_args.len() != 1 { return Err(SpadeError::runtime("set[key] expects 1 argument")); }
                 let res = self.invoke_set(set_idx, pos_args.into_iter().next().unwrap())?;
                 self.stack.push(res); Ok(())
+            }
+            Value::NativeCallable(cname) => {
+                if let Some(res) = self.host.get_mut().call_native(&cname, &pos_args) {
+                    let v = res?;
+                    self.stack.push(v);
+                    Ok(())
+                } else {
+                    Err(SpadeError::runtime(format!("Native function '{cname}' has no registered host handler")))
+                }
             }
             Value::Builtin(kind) => {
                 let r = self.invoke_builtin(kind, None, pos_args, named_args)?;
@@ -2282,6 +2371,36 @@ impl<'a, H: HostIo> Vm<'a, H> {
                 let Some(Value::List(list)) = receiver else { return Err(SpadeError::runtime("Expected list")); };
                 list.borrow_mut().clear(); Ok(Value::Null)
             }
+            BuiltinKind::ListContains => {
+                let Some(Value::List(list)) = receiver else { return Err(SpadeError::runtime("Expected list")); };
+                let target = args.first().cloned().unwrap_or(Value::Null);
+                Ok(Value::Bool(list.borrow().find_pos_eq(&target).is_some()))
+            }
+            BuiltinKind::DicValues => {
+                let Some(Value::Dic(dic)) = receiver else { return Err(SpadeError::runtime("Expected dic")); };
+                Ok(Value::List(Rc::new(RefCell::new(ListData::from_values(dic.borrow().iter().map(|(_, v)| v.clone()).collect())))))
+            }
+            BuiltinKind::StrContains => {
+                let s = receiver.as_ref().map(|v| v.to_spade_string()).unwrap_or_default();
+                let sub = args.first().map(|v| v.to_spade_string()).unwrap_or_default();
+                Ok(Value::Bool(s.contains(&sub)))
+            }
+            BuiltinKind::StrReplace => {
+                let s = receiver.as_ref().map(|v| v.to_spade_string()).unwrap_or_default();
+                let old = args.first().map(|v| v.to_spade_string()).unwrap_or_default();
+                let new_s = args.get(1).map(|v| v.to_spade_string()).unwrap_or_default();
+                Ok(Value::Str(Rc::new(s.replace(&old, &new_s))))
+            }
+            BuiltinKind::StrToInt => {
+                let s = receiver.as_ref().map(|v| v.to_spade_string()).unwrap_or_default();
+                let v = s.trim().parse::<i64>().map_err(|_| SpadeError::runtime(format!("Cannot parse '{s}' as int")))?;
+                Ok(Value::Int(v))
+            }
+            BuiltinKind::StrToFloat => {
+                let s = receiver.as_ref().map(|v| v.to_spade_string()).unwrap_or_default();
+                let v = s.trim().parse::<f64>().map_err(|_| SpadeError::runtime(format!("Cannot parse '{s}' as float")))?;
+                Ok(Value::Float(v))
+            }
             BuiltinKind::ListSort => {
                 let Some(Value::List(list)) = receiver else { return Err(SpadeError::runtime("Expected list")); };
                 list.borrow_mut().sort();
@@ -2448,12 +2567,15 @@ impl<'a, H: HostIo> Vm<'a, H> {
             BuiltinKind::MathCeil => Ok(Value::Int(as_float(args.first().unwrap_or(&Value::Int(0)))?.ceil() as i64)),
             BuiltinKind::MathSin => Ok(Value::Float(as_float(args.first().unwrap_or(&Value::Int(0)))?.sin())),
             BuiltinKind::MathCos => Ok(Value::Float(as_float(args.first().unwrap_or(&Value::Int(0)))?.cos())),
-            BuiltinKind::StrUpper => Ok(Value::Str(Rc::new(args.first().map(|v| v.to_spade_string()).unwrap_or_default().to_uppercase()))),
-            BuiltinKind::StrLower => Ok(Value::Str(Rc::new(args.first().map(|v| v.to_spade_string()).unwrap_or_default().to_lowercase()))),
-            BuiltinKind::StrTrim => Ok(Value::Str(Rc::new(args.first().map(|v| v.to_spade_string()).unwrap_or_default().trim().to_string()))),
+            BuiltinKind::StrUpper => Ok(Value::Str(Rc::new(receiver.as_ref().or_else(|| args.first()).map(|v| v.to_spade_string()).unwrap_or_default().to_uppercase()))),
+            BuiltinKind::StrLower => Ok(Value::Str(Rc::new(receiver.as_ref().or_else(|| args.first()).map(|v| v.to_spade_string()).unwrap_or_default().to_lowercase()))),
+            BuiltinKind::StrTrim => Ok(Value::Str(Rc::new(receiver.as_ref().or_else(|| args.first()).map(|v| v.to_spade_string()).unwrap_or_default().trim().to_string()))),
             BuiltinKind::StrSplit => {
-                let s = args.first().map(|v| v.to_spade_string()).unwrap_or_default();
-                let sep = args.get(1).map(|v| v.to_spade_string()).unwrap_or_else(|| " ".to_string());
+                let (s, sep) = if let Some(rec) = receiver {
+                    (rec.to_spade_string(), args.first().map(|v| v.to_spade_string()).unwrap_or_else(|| " ".to_string()))
+                } else {
+                    (args.first().map(|v| v.to_spade_string()).unwrap_or_default(), args.get(1).map(|v| v.to_spade_string()).unwrap_or_else(|| " ".to_string()))
+                };
                 Ok(Value::List(Rc::new(RefCell::new(ListData::Mixed(s.split(&sep).map(|p| Value::Str(Rc::new(p.to_string()))).collect())))))
             }
         }
@@ -2618,6 +2740,11 @@ impl<'a, H: HostIo> Vm<'a, H> {
             (Value::Int(x), Value::Float(y)) => Value::Float(x as f64 + y),
             (Value::Float(x), Value::Int(y)) => Value::Float(x + y as f64),
             (Value::Str(x), o) => Value::Str(Rc::new(format!("{x}{}", o.to_spade_string()))),
+            (Value::List(a), Value::List(b)) => {
+                let mut combined = a.borrow().to_vec_cloned();
+                combined.extend(b.borrow().to_vec_cloned());
+                Value::List(Rc::new(RefCell::new(ListData::from_values(combined))))
+            }
             (o, Value::Str(y)) => Value::Str(Rc::new(format!("{}{y}", o.to_spade_string()))),
             (x, y) => return Err(SpadeError::runtime(format!("Cannot add {} and {}", x.type_name(), y.type_name()))),
         };

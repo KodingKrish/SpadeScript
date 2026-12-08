@@ -6,6 +6,30 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::ptr;
 use std::rc::Rc;
+use crate::vm::ListData;
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpadeCTag {
+    Null = 0, Int = 1, Float = 2, Bool = 3, Str = 4, Vec2 = 5, Vec3 = 6, Ptr = 7,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union SpadeCUnion {
+    pub i: i64, pub f: f64, pub b: bool, pub s: *const c_char, pub vec: [f64; 3], pub handle: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SpadeCValue { pub tag: u8, pub val: SpadeCUnion }
+
+impl Default for SpadeCValue {
+    fn default() -> Self { Self { tag: 0, val: SpadeCUnion { i: 0 } } }
+}
+
+pub type SpadeNativeFn = extern "C" fn(user_data: *mut c_void, name: *const c_char, args: *const SpadeCValue, argc: usize) -> SpadeCValue;
+
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -18,6 +42,8 @@ pub struct SpadeHostCallbacks {
 
 struct FfiHostIo {
     cb: SpadeHostCallbacks,
+    native_fn: Option<SpadeNativeFn>,
+    native_ud: *mut c_void,
 }
 
 impl HostIo for FfiHostIo {
@@ -44,6 +70,66 @@ impl HostIo for FfiHostIo {
             return f(self.cb.user_data, ck.as_ptr(), cq.as_ptr());
         }
         false
+    }
+
+    fn has_native(&self) -> bool { self.native_fn.is_some() }
+
+    fn call_native(&mut self, name: &str, args: &[Value]) -> Option<Result<Value, crate::span::SpadeError>> {
+        let nf = self.native_fn?;
+        let Ok(cname) = CString::new(name) else { return Some(Err(crate::span::SpadeError::runtime("Invalid native fn name"))); };
+        let mut keep_strs: Vec<CString> = Vec::new();
+        let mut cargs: Vec<SpadeCValue> = Vec::with_capacity(args.len());
+        for a in args {
+            let cv = match a {
+                Value::Null => SpadeCValue::default(),
+                Value::Int(i) => SpadeCValue { tag: SpadeCTag::Int as u8, val: SpadeCUnion { i: *i } },
+                Value::Float(f) => SpadeCValue { tag: SpadeCTag::Float as u8, val: SpadeCUnion { f: *f } },
+                Value::Bool(b) => SpadeCValue { tag: SpadeCTag::Bool as u8, val: SpadeCUnion { b: *b } },
+                Value::Str(s) => {
+                    let cs = CString::new(s.replace('\0', "")).unwrap_or_default();
+                    let ptr = cs.as_ptr(); keep_strs.push(cs);
+                    SpadeCValue { tag: SpadeCTag::Str as u8, val: SpadeCUnion { s: ptr } }
+                }
+                Value::List(l) => {
+                    let ld = l.borrow();
+                    if ld.len() == 2 {
+                        let x = match ld.get_checked(0) { Ok(Value::Float(f)) => f, Ok(Value::Int(i)) => i as f64, _ => 0.0 };
+                        let y = match ld.get_checked(1) { Ok(Value::Float(f)) => f, Ok(Value::Int(i)) => i as f64, _ => 0.0 };
+                        SpadeCValue { tag: SpadeCTag::Vec2 as u8, val: SpadeCUnion { vec: [x, y, 0.0] } }
+                    } else if ld.len() == 3 {
+                        let x = match ld.get_checked(0) { Ok(Value::Float(f)) => f, Ok(Value::Int(i)) => i as f64, _ => 0.0 };
+                        let y = match ld.get_checked(1) { Ok(Value::Float(f)) => f, Ok(Value::Int(i)) => i as f64, _ => 0.0 };
+                        let z = match ld.get_checked(2) { Ok(Value::Float(f)) => f, Ok(Value::Int(i)) => i as f64, _ => 0.0 };
+                        SpadeCValue { tag: SpadeCTag::Vec3 as u8, val: SpadeCUnion { vec: [x, y, z] } }
+                    } else {
+                        let cs = CString::new(a.to_spade_string().replace('\0', "")).unwrap_or_default();
+                        let ptr = cs.as_ptr(); keep_strs.push(cs);
+                        SpadeCValue { tag: SpadeCTag::Str as u8, val: SpadeCUnion { s: ptr } }
+                    }
+                }
+                other => {
+                    let cs = CString::new(other.to_spade_string().replace('\0', "")).unwrap_or_default();
+                    let ptr = cs.as_ptr(); keep_strs.push(cs);
+                    SpadeCValue { tag: SpadeCTag::Str as u8, val: SpadeCUnion { s: ptr } }
+                }
+            };
+            cargs.push(cv);
+        }
+        let ret = nf(self.native_ud, cname.as_ptr(), cargs.as_ptr(), cargs.len());
+        drop(keep_strs);
+        let out = unsafe {
+            match ret.tag {
+                1 => Value::Int(ret.val.i),
+                2 => Value::Float(ret.val.f),
+                3 => Value::Bool(ret.val.b),
+                4 => Value::Str(Rc::new(cstr_to_string(ret.val.s).unwrap_or_default())),
+                5 => Value::List(Rc::new(std::cell::RefCell::new(ListData::Mixed(vec![Value::Float(ret.val.vec[0]), Value::Float(ret.val.vec[1])])))),
+                6 => Value::List(Rc::new(std::cell::RefCell::new(ListData::Mixed(vec![Value::Float(ret.val.vec[0]), Value::Float(ret.val.vec[1]), Value::Float(ret.val.vec[2])])))),
+                7 => Value::Int(ret.val.handle as i64),
+                _ => Value::Null,
+            }
+        };
+        Some(Ok(out))
     }
 
     fn query_mouse(&self, axis: &str) -> i64 {
@@ -87,7 +173,7 @@ pub extern "C" fn ss_vm_new_from_source(src: *const c_char, base_dir: *const c_c
         let Ok(module) = compile_source(&src_str) else {
             return ptr::null_mut();
         };
-        let host = FfiHostIo { cb: SpadeHostCallbacks::default() };
+        let host = FfiHostIo { cb: SpadeHostCallbacks::default(), native_fn: None, native_ud: ptr::null_mut() };
         let vm = Vm::new_owned(module, host, dir);
         Box::into_raw(Box::new(SpadeVmHandle { vm, last_error: CString::default() }))
     }))
@@ -105,7 +191,7 @@ pub extern "C" fn ss_vm_new_from_bytecode(bytes: *const u8, len: usize, base_dir
         let Ok(module) = CompiledModule::from_bytes(slice) else {
             return ptr::null_mut();
         };
-        let host = FfiHostIo { cb: SpadeHostCallbacks::default() };
+        let host = FfiHostIo { cb: SpadeHostCallbacks::default(), native_fn: None, native_ud: ptr::null_mut() };
         let vm = Vm::new_owned(module, host, dir);
         Box::into_raw(Box::new(SpadeVmHandle { vm, last_error: CString::default() }))
     }))
@@ -294,6 +380,18 @@ pub extern "C" fn ss_string_free(p: *mut c_char) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if !p.is_null() {
             unsafe { drop(CString::from_raw(p)); }
+        }
+    }));
+}
+
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ss_vm_register_native(vm: *mut SpadeVmHandle, fn_ptr: Option<SpadeNativeFn>, user_data: *mut c_void) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Some(h) = unsafe { vm.as_mut() } {
+            let host = h.vm.host_mut();
+            host.native_fn = fn_ptr;
+            host.native_ud = user_data;
         }
     }));
 }

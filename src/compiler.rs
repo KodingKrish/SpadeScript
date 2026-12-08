@@ -4,7 +4,7 @@ use crate::span::{SpadeError, Span};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-struct LoopContext { break_jumps: Vec<usize>, scope_depth: usize }
+struct LoopContext { break_jumps: Vec<usize>, continue_jumps: Vec<usize>, scope_depth: usize }
 
 pub struct Compiler {
     functions: Vec<FunctionProto>, classes: Vec<ClassProto>,
@@ -222,12 +222,14 @@ impl Compiler {
             Stmt::While { cond, body, label, span } => {
                 let loop_start = chunk.code.len();
                 let exit_jump = self.compile_cond_jump_false(cond, chunk, *span)?;
-                self.loop_stack.push(LoopContext { break_jumps: Vec::new(), scope_depth: self.current_scope_depth });
+                self.loop_stack.push(LoopContext { break_jumps: Vec::new(), continue_jumps: Vec::new(), scope_depth: self.current_scope_depth });
                 self.compile_block_stmts(body, label.clone(), chunk, *span)?;
                 chunk.emit(OpCode::Jump(loop_start), span.line, span.col);
                 let after_loop = chunk.code.len();
                 chunk.patch_jump(exit_jump, after_loop);
-                for bj in self.loop_stack.pop().unwrap().break_jumps { chunk.patch_jump(bj, after_loop); }
+                let lctx = self.loop_stack.pop().unwrap();
+                for cj in lctx.continue_jumps { chunk.patch_jump(cj, loop_start); }
+                for bj in lctx.break_jumps { chunk.patch_jump(bj, after_loop); }
             }
             Stmt::Loop { count, body, label, span } => {
                 let counter_name = format!("__loop_ctr_{}", self.next_site_id);
@@ -247,14 +249,107 @@ impl Compiler {
                 chunk.emit(OpCode::LoadConst(one), span.line, span.col);
                 chunk.emit(OpCode::Sub, span.line, span.col);
                 chunk.emit(OpCode::StoreVar(counter_name), span.line, span.col);
-                self.loop_stack.push(LoopContext { break_jumps: Vec::new(), scope_depth: self.current_scope_depth });
+                self.loop_stack.push(LoopContext { break_jumps: Vec::new(), continue_jumps: Vec::new(), scope_depth: self.current_scope_depth });
                 self.compile_block_stmts(body, label.clone(), chunk, *span)?;
                 chunk.emit(OpCode::Jump(loop_start), span.line, span.col);
                 let after_loop = chunk.code.len();
                 chunk.patch_jump(exit_jump, after_loop);
-                for bj in self.loop_stack.pop().unwrap().break_jumps { chunk.patch_jump(bj, after_loop); }
+                let lctx = self.loop_stack.pop().unwrap();
+                for cj in lctx.continue_jumps { chunk.patch_jump(cj, loop_start); }
+                for bj in lctx.break_jumps { chunk.patch_jump(bj, after_loop); }
                 self.current_scope_depth -= 1;
                 chunk.emit(OpCode::PopBlockScope, span.line, span.col);
+            }
+            Stmt::Continue { span } => {
+                let Some(ctx) = self.loop_stack.last() else { return Err(SpadeError::compile("'continue' outside loop", Some(*span))); };
+                for _ in 0..self.current_scope_depth.saturating_sub(ctx.scope_depth) { chunk.emit(OpCode::PopBlockScope, span.line, span.col); }
+                let jmp = chunk.emit(OpCode::Jump(0), span.line, span.col);
+                self.loop_stack.last_mut().unwrap().continue_jumps.push(jmp);
+            }
+            Stmt::ForIn { var_name, iterable, body, label, span } => {
+                let id = self.next_site_id; self.next_site_id += 1;
+                let lst_var = format!("__for_list_{id}");
+                let idx_var = format!("__for_idx_{id}");
+                let len_var = format!("__for_len_{id}");
+                chunk.emit(OpCode::PushBlockScope { label: None }, span.line, span.col);
+                self.current_scope_depth += 1;
+                self.compile_expr(iterable, chunk)?;
+                chunk.emit(OpCode::DeclareVar { name: lst_var.clone(), visibility: Visibility::Private, locked: false, forced_type: None }, span.line, span.col);
+                let z = chunk.add_const(Constant::Int(0));
+                chunk.emit(OpCode::LoadConst(z), span.line, span.col);
+                chunk.emit(OpCode::DeclareVar { name: idx_var.clone(), visibility: Visibility::Private, locked: false, forced_type: None }, span.line, span.col);
+                chunk.emit(OpCode::LoadVar("len".into()), span.line, span.col);
+                chunk.emit(OpCode::LoadVar(lst_var.clone()), span.line, span.col);
+                chunk.emit(OpCode::Call1, span.line, span.col);
+                chunk.emit(OpCode::DeclareVar { name: len_var.clone(), visibility: Visibility::Private, locked: false, forced_type: None }, span.line, span.col);
+
+                let loop_start = chunk.code.len();
+                chunk.emit(OpCode::LoadVar(idx_var.clone()), span.line, span.col);
+                chunk.emit(OpCode::LoadVar(len_var), span.line, span.col);
+                chunk.emit(OpCode::Lt, span.line, span.col);
+                let exit_jump = chunk.emit(OpCode::JumpIfFalse(0), span.line, span.col);
+
+                self.loop_stack.push(LoopContext { break_jumps: Vec::new(), continue_jumps: Vec::new(), scope_depth: self.current_scope_depth });
+                chunk.emit(OpCode::PushBlockScope { label: label.clone() }, span.line, span.col);
+                self.current_scope_depth += 1;
+                if self.in_fast_fn { self.local_scopes.push(HashMap::new()); }
+                chunk.emit(OpCode::LoadVar(lst_var), span.line, span.col);
+                chunk.emit(OpCode::LoadVar(idx_var.clone()), span.line, span.col);
+                chunk.emit(OpCode::Call1, span.line, span.col);
+                if self.in_fast_fn && self.labeled_depth == 0 {
+                    let vslot = self.next_local_slot; self.next_local_slot += 1;
+                    self.local_scopes.last_mut().unwrap().insert(var_name.clone(), vslot);
+                    chunk.emit(OpCode::DeclareLocal { slot: vslot, locked: false, forced_type: None }, span.line, span.col);
+                } else {
+                    chunk.emit(OpCode::DeclareVar { name: var_name.clone(), visibility: Visibility::Private, locked: false, forced_type: None }, span.line, span.col);
+                }
+                self.compile_stmt_list(body, chunk)?;
+                if self.in_fast_fn { self.local_scopes.pop(); }
+                self.current_scope_depth -= 1;
+                chunk.emit(OpCode::PopBlockScope, span.line, span.col);
+
+                let cont_ip = chunk.code.len();
+                chunk.emit(OpCode::LoadVar(idx_var.clone()), span.line, span.col);
+                let one = chunk.add_const(Constant::Int(1));
+                chunk.emit(OpCode::LoadConst(one), span.line, span.col);
+                chunk.emit(OpCode::Add, span.line, span.col);
+                chunk.emit(OpCode::StoreVar(idx_var), span.line, span.col);
+                chunk.emit(OpCode::Jump(loop_start), span.line, span.col);
+
+                let after_loop = chunk.code.len();
+                chunk.patch_jump(exit_jump, after_loop);
+                let lctx = self.loop_stack.pop().unwrap();
+                for cj in lctx.continue_jumps { chunk.patch_jump(cj, cont_ip); }
+                for bj in lctx.break_jumps { chunk.patch_jump(bj, after_loop); }
+                self.current_scope_depth -= 1;
+                chunk.emit(OpCode::PopBlockScope, span.line, span.col);
+            }
+            Stmt::UnpackVarDecl { visibility, locked, names, init, span } => {
+                let id = self.next_site_id; self.next_site_id += 1;
+                let tmp_var = format!("__unpack_{id}");
+                self.compile_expr(init, chunk)?;
+                chunk.emit(OpCode::DeclareVar { name: tmp_var.clone(), visibility: Visibility::Private, locked: false, forced_type: None }, span.line, span.col);
+                for (i, n) in names.iter().enumerate() {
+                    chunk.emit(OpCode::LoadVar(tmp_var.clone()), span.line, span.col);
+                    let ic = chunk.add_const(Constant::Int(i as i64));
+                    chunk.emit(OpCode::LoadConst(ic), span.line, span.col);
+                    chunk.emit(OpCode::Call1, span.line, span.col);
+                    if self.in_fast_fn && self.labeled_depth == 0 && *visibility == Visibility::Default {
+                        let slot = self.next_local_slot; self.next_local_slot += 1;
+                        if let Some(top) = self.local_scopes.last_mut() { top.insert(n.clone(), slot); }
+                        chunk.emit(OpCode::DeclareLocal { slot, locked: *locked, forced_type: None }, span.line, span.col);
+                    } else {
+                        chunk.emit(OpCode::DeclareVar { name: n.clone(), visibility: *visibility, locked: *locked, forced_type: None }, span.line, span.col);
+                    }
+                }
+            }
+            Stmt::Assert { cond, msg, span } => {
+                self.compile_expr(cond, chunk)?;
+                match msg {
+                    Some(m) => self.compile_expr(m, chunk)?,
+                    None => { let mc = chunk.add_const(Constant::Str("Assertion failed".into())); chunk.emit(OpCode::LoadConst(mc), span.line, span.col); }
+                }
+                chunk.emit(OpCode::Assert, span.line, span.col);
             }
             Stmt::Break { span } => {
                 let Some(ctx) = self.loop_stack.last() else { return Err(SpadeError::compile("'break[]' outside loop", Some(*span))); };
@@ -596,10 +691,67 @@ impl Compiler {
                     BinaryOp::Div => OpCode::Div, BinaryOp::Mod => OpCode::Mod, BinaryOp::Eq => OpCode::Eq,
                     BinaryOp::Neq => OpCode::Neq, BinaryOp::Lt => OpCode::Lt, BinaryOp::Gt => OpCode::Gt,
                     BinaryOp::Lte => OpCode::Lte, BinaryOp::Gte => OpCode::Gte,
+                    BinaryOp::Pow => OpCode::Pow, BinaryOp::In => OpCode::In, BinaryOp::NotIn => OpCode::NotIn,
                     BinaryOp::And | BinaryOp::Or => unreachable!(),
                 }, span.line, span.col);
             }
             Expr::Member { object, field, .. } => { self.compile_expr(object, chunk)?; chunk.emit(OpCode::GetField(field.clone()), span.line, span.col); }
+            Expr::SafeMember { object, field, .. } => { self.compile_expr(object, chunk)?; chunk.emit(OpCode::GetFieldSafe(field.clone()), span.line, span.col); }
+            Expr::Dbg { expr, .. } => { self.compile_expr(expr, chunk)?; chunk.emit(OpCode::Dbg { line: span.line, col: span.col }, span.line, span.col); }
+            Expr::Ternary { cond, then_expr, else_expr, .. } => {
+                self.compile_expr(cond, chunk)?;
+                let jf = chunk.emit(OpCode::JumpIfFalse(0), span.line, span.col);
+                self.compile_expr(then_expr, chunk)?;
+                let je = chunk.emit(OpCode::Jump(0), span.line, span.col);
+                chunk.patch_jump(jf, chunk.code.len());
+                self.compile_expr(else_expr, chunk)?;
+                chunk.patch_jump(je, chunk.code.len());
+            }
+            Expr::NullCoalesce { left, right, .. } => {
+                self.compile_expr(left, chunk)?;
+                let tid = self.next_site_id; self.next_site_id += 1;
+                let tv = format!("__nc_{tid}");
+                chunk.emit(OpCode::DeclareVar { name: tv.clone(), visibility: Visibility::Private, locked: false, forced_type: None }, span.line, span.col);
+                chunk.emit(OpCode::LoadVar(tv.clone()), span.line, span.col);
+                let nc = chunk.add_const(Constant::Null);
+                chunk.emit(OpCode::LoadConst(nc), span.line, span.col);
+                chunk.emit(OpCode::Neq, span.line, span.col);
+                let jf = chunk.emit(OpCode::JumpIfFalse(0), span.line, span.col);
+                chunk.emit(OpCode::LoadVar(tv), span.line, span.col);
+                let je = chunk.emit(OpCode::Jump(0), span.line, span.col);
+                chunk.patch_jump(jf, chunk.code.len());
+                self.compile_expr(right, chunk)?;
+                chunk.patch_jump(je, chunk.code.len());
+            }
+            Expr::Match { scrutinee, arms, .. } => {
+                let tid = self.next_site_id; self.next_site_id += 1;
+                let mv = format!("__match_{tid}");
+                self.compile_expr(scrutinee, chunk)?;
+                chunk.emit(OpCode::DeclareVar { name: mv.clone(), visibility: Visibility::Private, locked: false, forced_type: None }, span.line, span.col);
+                let mut end_jumps = Vec::new();
+                let mut matched_default = false;
+                for (pat_opt, val_expr) in arms {
+                    if let Some(pat) = pat_opt {
+                        chunk.emit(OpCode::LoadVar(mv.clone()), span.line, span.col);
+                        self.compile_expr(pat, chunk)?;
+                        chunk.emit(OpCode::Eq, span.line, span.col);
+                        let jf = chunk.emit(OpCode::JumpIfFalse(0), span.line, span.col);
+                        self.compile_expr(val_expr, chunk)?;
+                        end_jumps.push(chunk.emit(OpCode::Jump(0), span.line, span.col));
+                        chunk.patch_jump(jf, chunk.code.len());
+                    } else {
+                        self.compile_expr(val_expr, chunk)?;
+                        end_jumps.push(chunk.emit(OpCode::Jump(0), span.line, span.col));
+                        matched_default = true;
+                    }
+                }
+                if !matched_default {
+                    let nc = chunk.add_const(Constant::Null);
+                    chunk.emit(OpCode::LoadConst(nc), span.line, span.col);
+                }
+                let end_ip = chunk.code.len();
+                for ej in end_jumps { chunk.patch_jump(ej, end_ip); }
+            }
             Expr::BracketCall { callee, args, .. } => {
                 if let Expr::Member { object, field, .. } = callee.as_ref()
                     && field == "color"

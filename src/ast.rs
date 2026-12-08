@@ -71,7 +71,11 @@ pub enum Stmt {
     If { branches: Vec<(Option<Expr>, Vec<Stmt>)>, else_branch: Option<Vec<Stmt>>, label: Option<String>, span: Span },
     While { cond: Expr, body: Vec<Stmt>, label: Option<String>, span: Span },
     Loop { count: Expr, body: Vec<Stmt>, label: Option<String>, span: Span },
+    ForIn { var_name: String, iterable: Expr, body: Vec<Stmt>, label: Option<String>, span: Span },
+    UnpackVarDecl { visibility: Visibility, locked: bool, names: Vec<String>, init: Expr, span: Span },
+    Assert { cond: Expr, msg: Option<Expr>, span: Span },
     Break { span: Span },
+    Continue { span: Span },
     GotoLine { target_line: Expr, target_col: Expr, stop_at: Option<Expr>, span: Span },
     SetDecl { name: String, cases: Vec<(Expr, Vec<Stmt>)>, span: Span },
     DefineFn(FnDecl),
@@ -106,7 +110,7 @@ pub enum FStrPart { Text(String), Interp(Expr) }
 pub enum UnaryOp { Neg, Not }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BinaryOp { Add, Sub, Mul, Div, Mod, Eq, Neq, Lt, Gt, Lte, Gte, And, Or }
+pub enum BinaryOp { Add, Sub, Mul, Div, Mod, Pow, In, NotIn, Eq, Neq, Lt, Gt, Lte, Gte, And, Or }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
@@ -116,6 +120,11 @@ pub enum Expr {
     Unary { op: UnaryOp, expr: Box<Expr>, span: Span },
     Binary { left: Box<Expr>, op: BinaryOp, right: Box<Expr>, span: Span },
     Member { object: Box<Expr>, field: String, span: Span },
+    SafeMember { object: Box<Expr>, field: String, span: Span },
+    Ternary { cond: Box<Expr>, then_expr: Box<Expr>, else_expr: Box<Expr>, span: Span },
+    NullCoalesce { left: Box<Expr>, right: Box<Expr>, span: Span },
+    Match { scrutinee: Box<Expr>, arms: Vec<(Option<Expr>, Expr)>, span: Span },
+    Dbg { expr: Box<Expr>, span: Span },
     BracketCall { callee: Box<Expr>, args: Vec<CallArg>, span: Span },
     FileOp { args: Vec<FileArg>, span: Span },
     Cast { expr: Box<Expr>, target: ValueType, span: Span },
@@ -140,7 +149,7 @@ impl Expr {
             | Expr::Bool(_, s) | Expr::Null(s) | Expr::Ident(_, s) | Expr::TypeDefault(_, s)
             | Expr::ListLit(_, s) | Expr::DicLit(_, s) | Expr::FString(_, s)
             | Expr::Unary { span: s, .. } | Expr::Binary { span: s, .. }
-            | Expr::Member { span: s, .. } | Expr::BracketCall { span: s, .. }
+            | Expr::Member { span: s, .. } | Expr::SafeMember { span: s, .. } | Expr::Ternary { span: s, .. } | Expr::NullCoalesce { span: s, .. } | Expr::Match { span: s, .. } | Expr::Dbg { span: s, .. } | Expr::BracketCall { span: s, .. }
             | Expr::FileOp { span: s, .. } | Expr::Cast { span: s, .. }
             | Expr::Random { span: s, .. } | Expr::TimerRead { span: s, .. }
             | Expr::TimerCmd { span: s, .. } | Expr::KeyQuery { span: s, .. }

@@ -385,3 +385,105 @@ fn test_godot_csharp_style_attributes_metadata() {
     assert!(json.contains("\"default\":5"));
     assert!(json.contains("\"name\":\"_sprintMultiplier\""));
 }
+#[test]
+fn test_qol_gamedev_and_native_ffi() {
+    let src = r#"
+        var mask = [0b0101_0010];
+        var hexv = [0xFF_00];
+        var big = [1_000_000];
+        write[mask]; write[hexv]; write[big];
+
+        var x = [10];
+        x += 5;
+        x++;
+        x--;
+        write[x];
+        write[2 ** 5];
+
+        var hp = [50];
+        if [0 <= hp <= 100] write["in_range"];
+        if [False] { write["no"]; } elif [hp = 50] { write["elif_ok"]; };
+
+        var n = [null];
+        write[n?.speed ?? 5.5];
+        n ??= 99;
+        write[n];
+        write[hp > 20 ? "alive" : "dead"];
+
+        var rc = [0];
+        repeat [3] { rc += 1; };
+        write[rc];
+
+        var arr[list] = [10, 20, 30, 40];
+        write[arr[-1]];
+        write[20 in arr];
+        write[99 not in arr];
+
+        var sum = [0];
+        for [v in arr] {
+            if [v = 20] continue;
+            sum += v;
+        };
+        write[sum];
+
+        struct Weapon { var name; var dmg = 25; };
+        var w = [Weapon["Sword"]];
+        write[w.name];
+        write[w.dmg];
+
+        var mult = match "ice" { "ice" => 2, _ => 1 };
+        write[mult];
+
+        define dbl[v] { return[v * 2]; };
+        define add_n[v, k] { return[v + k]; };
+        write[5 |> dbl |> add_n[3]];
+
+        var vec = [[10, 20, 30]];
+        write[vec.XZ];
+
+        var [a, b, c] = vec;
+        write[a + b + c];
+        write["=" * 4];
+
+        var s = [" 12,34 "];
+        write[s.Trim[].Split[","][1].ToInt[]];
+    "#;
+    let host = run_source_captured(src, vec![], None).expect("QoL test failed");
+    assert_eq!(
+        host.output,
+        vec![
+            "82", "65280", "1000000", "15", "32", "in_range", "elif_ok",
+            "5.5", "99", "alive", "3", "40", "True", "True", "80",
+            "Sword", "25", "2", "13", "[10, 30]", "60", "====", "34"
+        ]
+    );
+}
+
+#[test]
+fn test_native_c_abi_dispatch_and_runtime_span() {
+    use std::ffi::{CStr, CString, c_void};
+    use std::os::raw::c_char;
+
+    extern "C" fn mock_godot_dispatch(_ud: *mut c_void, name: *const c_char, args: *const spadescript::ffi::SpadeCValue, argc: usize) -> spadescript::ffi::SpadeCValue {
+        let fname = unsafe { CStr::from_ptr(name) }.to_string_lossy();
+        let slice = unsafe { std::slice::from_raw_parts(args, argc) };
+        if fname == "GD.Add2" && slice.len() == 2 {
+            let a = unsafe { slice[0].val.i };
+            let b = unsafe { slice[1].val.i };
+            return spadescript::ffi::SpadeCValue {
+                tag: spadescript::ffi::SpadeCTag::Int as u8,
+                val: spadescript::ffi::SpadeCUnion { i: a + b },
+            };
+        }
+        spadescript::ffi::SpadeCValue::default()
+    }
+
+    let src = CString::new("public var res = [GD.Add2[17, 25]];").unwrap();
+    let vm = spadescript::ffi::ss_vm_new_from_source(src.as_ptr(), std::ptr::null());
+    assert!(!vm.is_null());
+    spadescript::ffi::ss_vm_register_native(vm, Some(mock_godot_dispatch), std::ptr::null_mut());
+    assert_eq!(spadescript::ffi::ss_vm_run_init(vm), 0);
+    let rname = CString::new("res").unwrap();
+    assert_eq!(spadescript::ffi::ss_vm_get_global_i64(vm, rname.as_ptr(), -1), 42);
+    spadescript::ffi::ss_vm_free(vm);
+}

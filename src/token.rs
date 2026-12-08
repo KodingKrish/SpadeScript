@@ -8,7 +8,10 @@ pub enum TokenKind {
     Var, Lock, Cast, If, Then, Else, While, Loop, Set, Case, Break, Define, Return,
     Program, Get, Class, Public, Private, Global, Attempt, Handle, Event, RunEvent, And, Or, Not,
     LBracket, RBracket, LBrace, RBrace, LParen, RParen, LAngle, RAngle,
-    Plus, Minus, Star, Slash, Percent, Eq, EqEq, Bang, NotEq, LessEq, GreaterEq,
+    Plus, Minus, Star, Slash, Percent, StarStar,
+    PlusEq, MinusEq, StarEq, SlashEq, PercentEq, PlusPlus, MinusMinus,
+    Question, QuestionQuestion, QuestionQuestionEq, QuestionDot,
+    PipeGreater, FatArrow, DotDotDot, Eq, EqEq, Bang, NotEq, LessEq, GreaterEq,
     Pipe, Dot, Comma, Colon, Semi, Eof,
 }
 

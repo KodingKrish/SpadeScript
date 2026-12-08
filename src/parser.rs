@@ -58,6 +58,14 @@ impl Parser {
         }
     }
 
+    fn parse_block_or_single_stmt(&mut self) -> Result<Vec<Stmt>, SpadeError> {
+        if self.peek().kind == TokenKind::LBrace {
+            self.parse_block()
+        } else {
+            Ok(vec![self.parse_stmt()?])
+        }
+    }
+
     fn parse_block(&mut self) -> Result<Vec<Stmt>, SpadeError> {
         self.expect(TokenKind::LBrace)?;
         let mut stmts = Vec::new();
@@ -256,6 +264,41 @@ impl Parser {
             TokenKind::If => self.parse_if(span),
             TokenKind::While => self.parse_while(span),
             TokenKind::Loop => self.parse_loop(span),
+            TokenKind::Ident(s) if s == "repeat" && self.peek_at(1).is_some_and(|t| t.kind == TokenKind::LBracket) => {
+                self.advance();
+                self.expect(TokenKind::LBracket)?;
+                let count = self.parse_expr()?;
+                self.expect(TokenKind::RBracket)?;
+                let label = self.parse_optional_label()?;
+                Ok(Stmt::Loop { count, body: self.parse_block_or_single_stmt()?, label, span })
+            }
+            TokenKind::Ident(s) if s == "for" && self.peek_at(1).is_some_and(|t| t.kind == TokenKind::LBracket) => {
+                self.advance();
+                self.expect(TokenKind::LBracket)?;
+                let (var_name, _) = self.expect_ident()?;
+                let (kw, kw_span) = self.expect_ident()?;
+                if kw != "in" { return Err(SpadeError::parse("Expected 'in' in for[item in list]", kw_span)); }
+                let iterable = self.parse_expr()?;
+                self.expect(TokenKind::RBracket)?;
+                let label = self.parse_optional_label()?;
+                Ok(Stmt::ForIn { var_name, iterable, body: self.parse_block_or_single_stmt()?, label, span })
+            }
+            TokenKind::Ident(s) if s == "continue" => {
+                self.advance();
+                if self.peek().kind == TokenKind::LBracket { self.advance(); self.expect(TokenKind::RBracket)?; }
+                Ok(Stmt::Continue { span })
+            }
+            TokenKind::Ident(s) if s == "struct" && self.peek_at(1).is_some_and(|t| matches!(t.kind, TokenKind::Ident(_))) => {
+                self.parse_struct_decl(Visibility::Default, span)
+            }
+            TokenKind::Ident(s) if s == "assert" && self.peek_at(1).is_some_and(|t| t.kind == TokenKind::LBracket) => {
+                self.advance();
+                self.expect(TokenKind::LBracket)?;
+                let cond = self.parse_expr()?;
+                let msg = if self.peek().kind == TokenKind::Comma { self.advance(); Some(self.parse_expr()?) } else { None };
+                self.expect(TokenKind::RBracket)?;
+                Ok(Stmt::Assert { cond, msg, span })
+            }
             TokenKind::Break => {
                 self.advance();
                 if self.peek().kind == TokenKind::LBracket { self.advance(); self.expect(TokenKind::RBracket)?; }
@@ -292,6 +335,30 @@ impl Parser {
             }
             _ => {
                 let lhs = self.parse_expr_opts(false, true)?;
+                if matches!(self.peek().kind, TokenKind::PlusPlus | TokenKind::MinusMinus) {
+                    let is_inc = self.advance().kind == TokenKind::PlusPlus;
+                    let op = if is_inc { BinaryOp::Add } else { BinaryOp::Sub };
+                    let value = Expr::Binary { left: Box::new(lhs.clone()), op, right: Box::new(Expr::Int(1, span)), span };
+                    let target = expr_to_assign_target(lhs, span)?;
+                    return Ok(Stmt::Assign { target, value, span });
+                }
+                if matches!(self.peek().kind, TokenKind::PlusEq | TokenKind::MinusEq | TokenKind::StarEq | TokenKind::SlashEq | TokenKind::PercentEq | TokenKind::QuestionQuestionEq) {
+                    let op_tok = self.advance().kind;
+                    let rhs = self.parse_expr()?;
+                    if op_tok == TokenKind::QuestionQuestionEq {
+                        let target = expr_to_assign_target(lhs.clone(), span)?;
+                        let cond = Expr::Binary { left: Box::new(lhs), op: BinaryOp::Eq, right: Box::new(Expr::Null(span)), span };
+                        return Ok(Stmt::If { branches: vec![(Some(cond), vec![Stmt::Assign { target, value: rhs, span }])], else_branch: None, label: None, span });
+                    }
+                    let bop = match op_tok {
+                        TokenKind::PlusEq => BinaryOp::Add, TokenKind::MinusEq => BinaryOp::Sub,
+                        TokenKind::StarEq => BinaryOp::Mul, TokenKind::SlashEq => BinaryOp::Div,
+                        _ => BinaryOp::Mod,
+                    };
+                    let value = Expr::Binary { left: Box::new(lhs.clone()), op: bop, right: Box::new(rhs), span };
+                    let target = expr_to_assign_target(lhs, span)?;
+                    return Ok(Stmt::Assign { target, value, span });
+                }
                 if self.peek().kind == TokenKind::Eq {
                     self.advance();
                     let value = if self.peek().kind == TokenKind::LBracket { self.parse_bracket_initializer(None)? } else { self.parse_expr()? };
@@ -320,6 +387,18 @@ impl Parser {
     }
 
     fn parse_var_decl(&mut self, visibility: Visibility, locked: bool, span: Span) -> Result<Stmt, SpadeError> {
+        if self.peek().kind == TokenKind::LBracket {
+            self.advance();
+            let mut names = Vec::new();
+            while !self.is_eof() && self.peek().kind != TokenKind::RBracket {
+                names.push(self.expect_ident()?.0);
+                if self.peek().kind == TokenKind::Comma { self.advance(); } else { break; }
+            }
+            self.expect(TokenKind::RBracket)?;
+            self.expect(TokenKind::Eq)?;
+            let init = self.parse_expr()?;
+            return Ok(Stmt::UnpackVarDecl { visibility, locked, names, init, span });
+        }
         let (name, _) = self.expect_ident()?;
         let mut forced_type = None;
         if self.peek().kind == TokenKind::LBracket {
@@ -383,10 +462,19 @@ impl Parser {
         self.expect(TokenKind::RBracket)?;
         if self.peek().kind == TokenKind::Then { self.advance(); }
         let label = self.parse_optional_label()?;
-        let body = self.parse_block()?;
+        let body = self.parse_block_or_single_stmt()?;
         let mut branches = vec![(Some(cond), body)];
         let mut else_branch = None;
-        while self.peek().kind == TokenKind::Else {
+        while self.peek().kind == TokenKind::Else || matches!(&self.peek().kind, TokenKind::Ident(s) if s == "elif") {
+            if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "elif") {
+                self.advance();
+                self.expect(TokenKind::LBracket)?;
+                let c = self.parse_expr()?;
+                self.expect(TokenKind::RBracket)?;
+                if self.peek().kind == TokenKind::Then { self.advance(); }
+                branches.push((Some(c), self.parse_block_or_single_stmt()?));
+                continue;
+            }
             self.advance();
             if self.peek().kind == TokenKind::If {
                 self.advance();
@@ -394,9 +482,9 @@ impl Parser {
                     self.advance(); let c = self.parse_expr()?; self.expect(TokenKind::RBracket)?; Some(c)
                 } else { None };
                 if self.peek().kind == TokenKind::Then { self.advance(); }
-                branches.push((bcond, self.parse_block()?));
+                branches.push((bcond, self.parse_block_or_single_stmt()?));
             } else {
-                else_branch = Some(self.parse_block()?);
+                else_branch = Some(self.parse_block_or_single_stmt()?);
                 break;
             }
         }
@@ -409,7 +497,7 @@ impl Parser {
         self.expect(TokenKind::RBracket)?;
         if self.peek().kind == TokenKind::Then { self.advance(); }
         let label = self.parse_optional_label()?;
-        Ok(Stmt::While { cond, body: self.parse_block()?, label, span })
+        Ok(Stmt::While { cond, body: self.parse_block_or_single_stmt()?, label, span })
     }
 
     fn parse_loop(&mut self, span: Span) -> Result<Stmt, SpadeError> {
@@ -417,7 +505,7 @@ impl Parser {
         let count = self.parse_expr()?;
         self.expect(TokenKind::RBracket)?;
         let label = self.parse_optional_label()?;
-        Ok(Stmt::Loop { count, body: self.parse_block()?, label, span })
+        Ok(Stmt::Loop { count, body: self.parse_block_or_single_stmt()?, label, span })
     }
 
     fn parse_set_decl(&mut self, span: Span) -> Result<Stmt, SpadeError> {
@@ -512,6 +600,46 @@ impl Parser {
         if self.peek().kind == TokenKind::LBracket { self.advance(); self.expect(TokenKind::RBracket)?; }
         let label = self.parse_optional_label()?;
         Ok(Stmt::ProgramInit { name, body: self.parse_block()?, label, span })
+    }
+
+    fn parse_struct_decl(&mut self, visibility: Visibility, span: Span) -> Result<Stmt, SpadeError> {
+        self.advance(); // struct
+        let (name, _) = self.expect_ident()?;
+        self.expect(TokenKind::LBrace)?;
+        let mut fields = Vec::new();
+        let mut defaults = Vec::new();
+        while !self.is_eof() && self.peek().kind != TokenKind::RBrace {
+            self.skip_semis();
+            if self.peek().kind == TokenKind::RBrace { break; }
+            self.expect(TokenKind::Var)?;
+            let (fname, fspan) = self.expect_ident()?;
+            let mut fdef = Expr::Null(fspan);
+            if self.peek().kind == TokenKind::Eq {
+                self.advance();
+                fdef = if self.peek().kind == TokenKind::LBracket { self.parse_bracket_initializer(None)? } else { self.parse_expr()? };
+            }
+            fields.push(fname);
+            defaults.push(fdef);
+            self.skip_semis();
+        }
+        self.expect(TokenKind::RBrace)?;
+        let mut loadout_body = Vec::new();
+        for (fname, fdef) in fields.iter().zip(defaults.into_iter()) {
+            let arg_expr = Expr::Ident(fname.clone(), span);
+            let val_expr = Expr::NullCoalesce { left: Box::new(arg_expr), right: Box::new(fdef), span };
+            loadout_body.push(Stmt::Assign {
+                target: AssignTarget::Field { object: Expr::Ident("self".into(), span), field: fname.clone() },
+                value: val_expr,
+                span,
+            });
+        }
+        let mut params = fields;
+        params.push("self".into());
+        let loadout = FnDecl {
+            attributes: Vec::new(), visibility: Visibility::Public, name: "_loadout_".into(),
+            params: Vec::new(), body: loadout_body, subfunctions: Vec::new(), label: None, span,
+        };
+        Ok(Stmt::ClassDecl { attributes: Vec::new(), visibility, name, params, methods: vec![loadout], span })
     }
 
     fn parse_get_import(&mut self, span: Span) -> Result<Stmt, SpadeError> {
@@ -845,7 +973,47 @@ impl Parser {
 
     fn parse_expr(&mut self) -> Result<Expr, SpadeError> { self.parse_expr_opts(true, true) }
     fn parse_expr_no_gt(&mut self) -> Result<Expr, SpadeError> { self.parse_expr_opts(true, false) }
-    fn parse_expr_opts(&mut self, allow_single_eq: bool, allow_gt: bool) -> Result<Expr, SpadeError> { self.parse_or(allow_single_eq, allow_gt) }
+    fn parse_expr_opts(&mut self, allow_single_eq: bool, allow_gt: bool) -> Result<Expr, SpadeError> {
+        let expr = self.parse_ternary(allow_single_eq, allow_gt)?;
+        if self.peek().kind == TokenKind::PipeGreater {
+            let mut left = expr;
+            while self.peek().kind == TokenKind::PipeGreater {
+                let span = self.advance().span;
+                let right = self.parse_ternary(allow_single_eq, allow_gt)?;
+                left = match right {
+                    Expr::BracketCall { callee, mut args, .. } => {
+                        args.insert(0, CallArg::Positional(left));
+                        Expr::BracketCall { callee, args, span }
+                    }
+                    other => Expr::BracketCall { callee: Box::new(other), args: vec![CallArg::Positional(left)], span },
+                };
+            }
+            return Ok(left);
+        }
+        Ok(expr)
+    }
+
+    fn parse_ternary(&mut self, allow_single_eq: bool, allow_gt: bool) -> Result<Expr, SpadeError> {
+        let mut expr = self.parse_null_coalesce(allow_single_eq, allow_gt)?;
+        if self.peek().kind == TokenKind::Question {
+            let span = self.advance().span;
+            let then_expr = self.parse_expr()?;
+            self.expect(TokenKind::Colon)?;
+            let else_expr = self.parse_ternary(allow_single_eq, allow_gt)?;
+            expr = Expr::Ternary { cond: Box::new(expr), then_expr: Box::new(then_expr), else_expr: Box::new(else_expr), span };
+        }
+        Ok(expr)
+    }
+
+    fn parse_null_coalesce(&mut self, allow_single_eq: bool, allow_gt: bool) -> Result<Expr, SpadeError> {
+        let mut left = self.parse_or(allow_single_eq, allow_gt)?;
+        while self.peek().kind == TokenKind::QuestionQuestion {
+            let span = self.advance().span;
+            let right = self.parse_or(allow_single_eq, allow_gt)?;
+            left = Expr::NullCoalesce { left: Box::new(left), right: Box::new(right), span };
+        }
+        Ok(left)
+    }
 
     fn parse_or(&mut self, allow_single_eq: bool, allow_gt: bool) -> Result<Expr, SpadeError> {
         let mut left = self.parse_and(allow_single_eq, allow_gt)?;
@@ -884,20 +1052,42 @@ impl Parser {
     }
 
     fn parse_comparison(&mut self, allow_gt: bool) -> Result<Expr, SpadeError> {
-        let mut left = self.parse_term()?;
+        let first = self.parse_term()?;
+        let mut chain: Vec<(BinaryOp, Expr, Span)> = Vec::new();
         loop {
-            let op = match self.peek().kind {
-                TokenKind::LAngle => BinaryOp::Lt,
-                TokenKind::RAngle if allow_gt => BinaryOp::Gt,
-                TokenKind::LessEq => BinaryOp::Lte,
-                TokenKind::GreaterEq => BinaryOp::Gte,
-                _ => break,
+            let op_opt = match &self.peek().kind {
+                TokenKind::LAngle => Some(BinaryOp::Lt),
+                TokenKind::RAngle if allow_gt => Some(BinaryOp::Gt),
+                TokenKind::LessEq => Some(BinaryOp::Lte),
+                TokenKind::GreaterEq => Some(BinaryOp::Gte),
+                TokenKind::Ident(s) if s == "in" => Some(BinaryOp::In),
+                TokenKind::Not if matches!(self.peek_at(1).map(|t| &t.kind), Some(TokenKind::Ident(s)) if s == "in") => {
+                    self.advance();
+                    Some(BinaryOp::NotIn)
+                }
+                _ => None,
             };
+            let Some(op) = op_opt else { break; };
             let span = self.advance().span;
-            let right = self.parse_term()?;
-            left = Expr::Binary { left: Box::new(left), op, right: Box::new(right), span };
+            let rhs = self.parse_term()?;
+            chain.push((op, rhs, span));
         }
-        Ok(left)
+        if chain.is_empty() { return Ok(first); }
+        if chain.len() == 1 {
+            let (op, rhs, span) = chain.remove(0);
+            return Ok(Expr::Binary { left: Box::new(first), op, right: Box::new(rhs), span });
+        }
+        let mut prev = first;
+        let mut acc: Option<Expr> = None;
+        for (op, rhs, span) in chain {
+            let cmp_expr = Expr::Binary { left: Box::new(prev), op, right: Box::new(rhs.clone()), span };
+            acc = Some(match acc {
+                Some(a) => Expr::Binary { left: Box::new(a), op: BinaryOp::And, right: Box::new(cmp_expr), span },
+                None => cmp_expr,
+            });
+            prev = rhs;
+        }
+        Ok(acc.unwrap())
     }
 
     fn parse_term(&mut self) -> Result<Expr, SpadeError> {
@@ -914,14 +1104,24 @@ impl Parser {
     }
 
     fn parse_factor(&mut self) -> Result<Expr, SpadeError> {
-        let mut left = self.parse_unary()?;
+        let mut left = self.parse_power()?;
         loop {
             let op = match self.peek().kind {
                 TokenKind::Star => BinaryOp::Mul, TokenKind::Slash => BinaryOp::Div, TokenKind::Percent => BinaryOp::Mod, _ => break,
             };
             let span = self.advance().span;
-            let right = self.parse_unary()?;
+            let right = self.parse_power()?;
             left = Expr::Binary { left: Box::new(left), op, right: Box::new(right), span };
+        }
+        Ok(left)
+    }
+
+    fn parse_power(&mut self) -> Result<Expr, SpadeError> {
+        let left = self.parse_unary()?;
+        if self.peek().kind == TokenKind::StarStar {
+            let span = self.advance().span;
+            let right = self.parse_power()?;
+            return Ok(Expr::Binary { left: Box::new(left), op: BinaryOp::Pow, right: Box::new(right), span });
         }
         Ok(left)
     }
@@ -942,6 +1142,11 @@ impl Parser {
                     let span = self.advance().span;
                     let (field, _) = self.expect_key_ident()?;
                     expr = Expr::Member { object: Box::new(expr), field, span };
+                }
+                TokenKind::QuestionDot => {
+                    let span = self.advance().span;
+                    let (field, _) = self.expect_key_ident()?;
+                    expr = Expr::SafeMember { object: Box::new(expr), field, span };
                 }
                 TokenKind::LBracket => {
                     let span = self.advance().span;
@@ -992,6 +1197,30 @@ impl Parser {
             }
             TokenKind::Ident(ref s) if s == "api" && self.peek_at(1).is_some_and(|t| t.kind == TokenKind::Dot) => {
                 self.advance(); Ok(Expr::ApiRoot(tok.span))
+            }
+            TokenKind::Ident(ref s) if s == "dbg" && self.peek_at(1).is_some_and(|t| t.kind == TokenKind::LBracket) => {
+                self.advance(); self.advance();
+                let inner = self.parse_expr()?;
+                self.expect(TokenKind::RBracket)?;
+                Ok(Expr::Dbg { expr: Box::new(inner), span: tok.span })
+            }
+            TokenKind::Ident(ref s) if s == "match" => {
+                self.advance();
+                let scrutinee = self.parse_expr()?;
+                self.expect(TokenKind::LBrace)?;
+                let mut arms = Vec::new();
+                while !self.is_eof() && self.peek().kind != TokenKind::RBrace {
+                    let pat = if matches!(&self.peek().kind, TokenKind::Ident(w) if w == "_") {
+                        self.advance(); None
+                    } else { Some(self.parse_expr()?) };
+                    self.expect(TokenKind::FatArrow)?;
+                    let val = self.parse_expr()?;
+                    arms.push((pat, val));
+                    if self.peek().kind == TokenKind::Comma { self.advance(); }
+                    else { self.skip_semis(); if self.peek().kind == TokenKind::RBrace { break; } }
+                }
+                self.expect(TokenKind::RBrace)?;
+                Ok(Expr::Match { scrutinee: Box::new(scrutinee), arms, span: tok.span })
             }
             TokenKind::Ident(s) => { self.advance(); Ok(Expr::Ident(s, tok.span)) }
             TokenKind::LParen => { self.advance(); let e = self.parse_expr()?; self.expect(TokenKind::RParen)?; Ok(e) }
@@ -1196,5 +1425,17 @@ fn attach_attributes_to_stmt(stmt: &mut Stmt, attrs: Vec<Attribute>) {
         Stmt::ClassDecl { attributes, .. } => attributes.extend(attrs),
         Stmt::EventDecl { attributes, .. } => attributes.extend(attrs),
         _ => {}
+    }
+}
+
+fn expr_to_assign_target(lhs: Expr, span: Span) -> Result<AssignTarget, SpadeError> {
+    match lhs {
+        Expr::Ident(name, _) => Ok(AssignTarget::Var(name)),
+        Expr::Member { object, field, .. } => Ok(AssignTarget::Field { object: *object, field }),
+        Expr::BracketCall { callee, mut args, .. } if args.len() == 1 => match args.remove(0) {
+            CallArg::Positional(index) => Ok(AssignTarget::Index { object: *callee, index }),
+            CallArg::Named { .. } => Err(SpadeError::parse("Invalid named index on assignment target", span)),
+        },
+        _ => Err(SpadeError::parse("Invalid assignment target", span)),
     }
 }

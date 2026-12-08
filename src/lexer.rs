@@ -83,11 +83,48 @@ impl<'a> Lexer<'a> {
             '[' => TokenKind::LBracket, ']' => TokenKind::RBracket,
             '{' => TokenKind::LBrace, '}' => TokenKind::RBrace,
             '(' => TokenKind::LParen, ')' => TokenKind::RParen,
-            '+' => TokenKind::Plus, '-' => TokenKind::Minus,
-            '*' => TokenKind::Star, '/' => TokenKind::Slash, '%' => TokenKind::Percent,
-            '|' => if self.current_char() == Some('|') { self.advance(); TokenKind::Or } else { TokenKind::Pipe }, '.' => TokenKind::Dot, ',' => TokenKind::Comma,
-            ':' => TokenKind::Colon, ';' => TokenKind::Semi,
-            '=' => if self.current_char() == Some('=') { self.advance(); TokenKind::EqEq } else { TokenKind::Eq },
+            '+' => match self.current_char() {
+                Some('+') => { self.advance(); TokenKind::PlusPlus }
+                Some('=') => { self.advance(); TokenKind::PlusEq }
+                _ => TokenKind::Plus,
+            },
+            '-' => match self.current_char() {
+                Some('-') => { self.advance(); TokenKind::MinusMinus }
+                Some('=') => { self.advance(); TokenKind::MinusEq }
+                _ => TokenKind::Minus,
+            },
+            '*' => match self.current_char() {
+                Some('*') => { self.advance(); TokenKind::StarStar }
+                Some('=') => { self.advance(); TokenKind::StarEq }
+                _ => TokenKind::Star,
+            },
+            '/' => if self.current_char() == Some('=') { self.advance(); TokenKind::SlashEq } else { TokenKind::Slash },
+            '%' => if self.current_char() == Some('=') { self.advance(); TokenKind::PercentEq } else { TokenKind::Percent },
+            '|' => match self.current_char() {
+                Some('|') => { self.advance(); TokenKind::Or }
+                Some('>') => { self.advance(); TokenKind::PipeGreater }
+                _ => TokenKind::Pipe,
+            },
+            '.' => {
+                if self.current_char() == Some('.') && self.peek_char(1) == Some('.') {
+                    self.advance(); self.advance(); TokenKind::DotDotDot
+                } else { TokenKind::Dot }
+            }
+            '?' => match self.current_char() {
+                Some('?') => {
+                    self.advance();
+                    if self.current_char() == Some('=') { self.advance(); TokenKind::QuestionQuestionEq }
+                    else { TokenKind::QuestionQuestion }
+                }
+                Some('.') => { self.advance(); TokenKind::QuestionDot }
+                _ => TokenKind::Question,
+            },
+            ',' => TokenKind::Comma, ':' => TokenKind::Colon, ';' => TokenKind::Semi,
+            '=' => match self.current_char() {
+                Some('=') => { self.advance(); TokenKind::EqEq }
+                Some('>') => { self.advance(); TokenKind::FatArrow }
+                _ => TokenKind::Eq,
+            },
             '!' => if self.current_char() == Some('=') { self.advance(); TokenKind::NotEq } else { TokenKind::Bang },
             '<' => if self.current_char() == Some('=') { self.advance(); TokenKind::LessEq } else { TokenKind::LAngle },
             '>' => if self.current_char() == Some('=') { self.advance(); TokenKind::GreaterEq } else { TokenKind::RAngle },
@@ -200,42 +237,66 @@ impl<'a> Lexer<'a> {
     }
 
     fn lex_number(&mut self, line: usize, col: usize, offset: usize) -> Result<Token, SpadeError> {
+        if self.current_char() == Some('0') && matches!(self.peek_char(1), Some('x' | 'X' | 'b' | 'B')) {
+            self.advance();
+            let base_ch = self.advance().unwrap();
+            let radix = if base_ch == 'x' || base_ch == 'X' { 16 } else { 2 };
+            let mut digits = String::new();
+            while let Some(ch) = self.current_char() {
+                if ch == '_' { self.advance(); continue; }
+                if ch.is_digit(radix) { digits.push(ch); self.advance(); } else { break; }
+            }
+            let span = Span::new(line, col, offset, self.pos - offset);
+            if digits.is_empty() { return Err(SpadeError::lex("Expected digits after radix prefix", span)); }
+            let val = i64::from_str_radix(&digits, radix).map_err(|_| SpadeError::lex(format!("Invalid radix-{radix} int '{digits}'"), span))?;
+            return Ok(Token::new(TokenKind::Int(val), span));
+        }
+
         let mut is_float = false;
+        let mut clean = String::new();
         while let Some(ch) = self.current_char() {
-            if ch.is_ascii_digit() { self.advance(); }
-            else if ch == '.' && !is_float && self.peek_char(1).is_some_and(|c| c.is_ascii_digit()) && !self.has_second_dot_after_frac() {
-                is_float = true; self.advance();
+            if ch.is_ascii_digit() {
+                clean.push(ch); self.advance();
+            } else if ch == '_' && self.peek_char(1).is_some_and(|c| c.is_ascii_digit() || c == '_') {
+                self.advance();
+            } else if ch == '.' && !is_float && self.peek_char(1).is_some_and(|c| c.is_ascii_digit()) && !self.has_second_dot_after_frac() {
+                is_float = true; clean.push('.'); self.advance();
             } else { break; }
         }
-        let slice = &self.src[offset..self.pos];
+        if self.src[self.pos..].starts_with("deg") && !self.peek_char(3).is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+            self.advance(); self.advance(); self.advance();
+            let span = Span::new(line, col, offset, self.pos - offset);
+            let val = clean.parse::<f64>().map_err(|_| SpadeError::lex(format!("Invalid deg literal '{clean}deg'"), span))?;
+            return Ok(Token::new(TokenKind::Float(val.to_radians()), span));
+        }
         if self.current_char() == Some('m') && self.peek_char(1) == Some('s') && !self.peek_char(2).is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
             self.advance(); self.advance();
             let span = Span::new(line, col, offset, self.pos - offset);
-            let val = slice.parse::<f64>().map_err(|_| SpadeError::lex(format!("Invalid duration '{slice}ms'"), span))?;
+            let val = clean.parse::<f64>().map_err(|_| SpadeError::lex(format!("Invalid duration '{clean}ms'"), span))?;
             return Ok(Token::new(TokenKind::Float(val / 1000.0), span));
         }
         if self.current_char() == Some('s') && !self.peek_char(1).is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
             self.advance();
             let span = Span::new(line, col, offset, self.pos - offset);
-            let val = slice.parse::<f64>().map_err(|_| SpadeError::lex(format!("Invalid duration '{slice}s'"), span))?;
+            let val = clean.parse::<f64>().map_err(|_| SpadeError::lex(format!("Invalid duration '{clean}s'"), span))?;
             return Ok(Token::new(TokenKind::Float(val), span));
         }
         if self.current_char() == Some('p') && self.peek_char(1) == Some('x') && !self.peek_char(2).is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
             self.advance(); self.advance();
             let span = Span::new(line, col, offset, self.pos - offset);
             if is_float {
-                let val = slice.parse::<f64>().map_err(|_| SpadeError::lex(format!("Invalid px '{slice}px'"), span))?;
+                let val = clean.parse::<f64>().map_err(|_| SpadeError::lex(format!("Invalid px '{clean}px'"), span))?;
                 return Ok(Token::new(TokenKind::Float(val), span));
             }
-            let val = slice.parse::<i64>().map_err(|_| SpadeError::lex(format!("Invalid px '{slice}px'"), span))?;
+            let val = clean.parse::<i64>().map_err(|_| SpadeError::lex(format!("Invalid px '{clean}px'"), span))?;
             return Ok(Token::new(TokenKind::Int(val), span));
         }
         let span = Span::new(line, col, offset, self.pos - offset);
         if is_float {
-            let val = slice.parse::<f64>().map_err(|_| SpadeError::lex(format!("Invalid float '{slice}'"), span))?;
+            let val = clean.parse::<f64>().map_err(|_| SpadeError::lex(format!("Invalid float '{clean}'"), span))?;
             Ok(Token::new(TokenKind::Float(val), span))
         } else {
-            let val = slice.parse::<i64>().map_err(|_| SpadeError::lex(format!("Invalid int '{slice}'"), span))?;
+            let val = clean.parse::<i64>().map_err(|_| SpadeError::lex(format!("Invalid int '{clean}'"), span))?;
             Ok(Token::new(TokenKind::Int(val), span))
         }
     }

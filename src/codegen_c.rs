@@ -1000,6 +1000,7 @@ impl CCodegen {
                     BinaryOp::Mul => format!("ss_mul({l}, {r})"),
                     BinaryOp::Div => format!("ss_div({l}, {r})"),
                     BinaryOp::Mod => format!("ss_mod({l}, {r})"),
+                    BinaryOp::Pow | BinaryOp::In | BinaryOp::NotIn => return Err(SpadeError::compile("Native AOT fallback", None)),
                     BinaryOp::Eq => format!("ss_bool(ss_eq_bool({l}, {r}))"),
                     BinaryOp::Neq => format!("ss_bool(!ss_eq_bool({l}, {r}))"),
                     BinaryOp::Lt => format!("ss_lt({l}, {r})"),
