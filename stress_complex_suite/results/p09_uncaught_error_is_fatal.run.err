@@ -1,0 +1,5 @@
+error[E0004]: uncaught
+  --> /home/root1/SpadeScript/stress_complex_suite/probe/p09_uncaught_error_is_fatal.ss:3:6
+   |
+ 3 | error["uncaught"];
+   |      ^

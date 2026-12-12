@@ -1,0 +1,16 @@
+FAIL [probe] probe/p04_DIVERGE_lock_ignored_by_native:run
+FAIL [probe] probe/p04_DIVERGE_lock_ignored_by_native:aot
+FAIL [probe] probe/p05_DIVERGE_seeded_random_native:run
+FAIL [probe] probe/p06_DIVERGE_dict_lookup_native:run
+FAIL [probe] probe/p06_DIVERGE_dict_lookup_native:aot
+FAIL [probe] probe/p10_DOC_GAP_lambdas_filter_map:check
+FAIL [probe] probe/p10_DOC_GAP_lambdas_filter_map:run
+FAIL [probe] probe/p10_DOC_GAP_lambdas_filter_map:vm
+FAIL [probe] probe/p10_DOC_GAP_lambdas_filter_map:aot (native build failed: see results/p10_DOC_GAP_lambdas_filter_map.build.log)
+FAIL [probe] probe/p12_DOC_GAP_spread:check
+FAIL [probe] probe/p12_DOC_GAP_spread:run
+FAIL [probe] probe/p12_DOC_GAP_spread:vm
+FAIL [probe] probe/p12_DOC_GAP_spread:aot (native build failed: see results/p12_DOC_GAP_spread.build.log)
+SUMMARY: 503/503 passed, 0 failed, 8 skipped (known AOT limits) in 41.54s
+PROBE (informational): 33 passed, 13 failed, 6 skipped
+Details: /home/root1/SpadeScript/stress_complex_suite/results/*.diff and /home/root1/SpadeScript/stress_complex_suite/results/*.build.log

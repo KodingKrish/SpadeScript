@@ -1,0 +1,8 @@
+FAIL [probe] probe/p04_DIVERGE_lock_ignored_by_native:run
+FAIL [probe] probe/p05_DIVERGE_seeded_random_native:run
+FAIL [probe] probe/p06_DIVERGE_dict_lookup_native:run
+FAIL [probe] probe/p12_DOC_GAP_spread:check
+FAIL [probe] probe/p12_DOC_GAP_spread:run
+SUMMARY: 257/257 passed, 0 failed, 0 skipped (known AOT limits) in 5.13s
+PROBE (informational): 21 passed, 5 failed, 0 skipped
+Details: /home/root1/SpadeScript/stress_complex_suite/results/*.diff and /home/root1/SpadeScript/stress_complex_suite/results/*.build.log

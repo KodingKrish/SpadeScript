@@ -1,0 +1,5 @@
+error[E0002]: Unexpected token in expression: DotDotDot
+  --> /home/root1/SpadeScript/stress_complex_suite/probe/p12_DOC_GAP_spread.ss:4:10
+   |
+ 4 | var c = [...a, ...b];
+   |          ^^^

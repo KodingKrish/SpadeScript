@@ -15,7 +15,7 @@ pub enum BuiltinKind {
     TerminalGetCurrentShell, TerminalCloseCurrentShell,
     TerminalGetCloseShell, TerminalGetOutputShell,
     ApiServe, ApiStop, ApiPasskey,
-    ListAdd, ListPop, ListRemove, ListClear, ListSort, ListContains,
+    ListAdd, ListPop, ListRemove, ListClear, ListSort, ListContains, ListFilter, ListMap,
     List1BasedGet, List1BasedInsert, List1BasedRemove,
     DicKeys, DicHas, DicValues, Dic1BasedGet, DicAdd, DicRemove, DicOverwrite, DicOrder,
     MathSqrt, MathAbs, MathPow, MathFloor, MathCeil, MathSin, MathCos,

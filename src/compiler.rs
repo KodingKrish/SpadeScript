@@ -617,7 +617,50 @@ impl Compiler {
                 if let Some(slot) = self.lookup_local(name) { chunk.emit(OpCode::LoadLocal(slot), span.line, span.col); }
                 else { chunk.emit(OpCode::LoadVar(name.clone()), span.line, span.col); }
             }
-            Expr::ListLit(items, _) => { for item in items { self.compile_expr(item, chunk)?; } chunk.emit(OpCode::MakeList(items.len()), span.line, span.col); }
+            Expr::Spread { expr, .. } => {
+                self.compile_expr(expr, chunk)?;
+                chunk.emit(OpCode::Cast(ValueType::List), span.line, span.col);
+            }
+            Expr::Lambda { param, body, .. } => {
+                let decl = FnDecl {
+                    visibility: Visibility::Default,
+                    name: format!("__lambda_{}_{}", span.line, span.col),
+                    params: vec![ParamSpec::Positional(param.clone())],
+                    body: vec![Stmt::Return { value: Some((**body).clone()), ret_type: None, span }],
+                    subfunctions: Vec::new(),
+                    label: None,
+                    span,
+                    attributes: Vec::new(),
+                };
+                let fn_idx = self.compile_fn_proto(&decl)?;
+                let c = chunk.add_const(Constant::FuncRef(fn_idx));
+                chunk.emit(OpCode::LoadConst(c), span.line, span.col);
+            }
+            Expr::ListLit(items, _) => {
+                let has_spread = items.iter().any(|it| matches!(it, Expr::Spread { .. }));
+                if !has_spread {
+                    for item in items { self.compile_expr(item, chunk)?; }
+                    chunk.emit(OpCode::MakeList(items.len()), span.line, span.col);
+                } else if items.is_empty() {
+                    chunk.emit(OpCode::MakeList(0), span.line, span.col);
+                } else {
+                    for (idx, item) in items.iter().enumerate() {
+                        match item {
+                            Expr::Spread { expr, .. } => {
+                                self.compile_expr(expr, chunk)?;
+                                chunk.emit(OpCode::Cast(ValueType::List), span.line, span.col);
+                            }
+                            other => {
+                                self.compile_expr(other, chunk)?;
+                                chunk.emit(OpCode::MakeList(1), span.line, span.col);
+                            }
+                        }
+                        if idx > 0 {
+                            chunk.emit(OpCode::Add, span.line, span.col);
+                        }
+                    }
+                }
+            }
             Expr::DicLit(entries, _) => { for (k, v) in entries { self.compile_expr(k, chunk)?; self.compile_expr(v, chunk)?; } chunk.emit(OpCode::MakeDic(entries.len()), span.line, span.col); }
             Expr::FString(parts, _) => {
                 for p in parts {

@@ -450,9 +450,22 @@ impl Parser {
         }
         self.skip_semis();
         self.expect(TokenKind::RBracket)?;
+        let has_spread = items.iter().any(|it| matches!(it, Expr::Spread { .. }));
         match forced_type {
-            Some(ValueType::List) => if items.len() == 1 && matches!(items[0], Expr::ListLit(_, _)) { Ok(items.remove(0)) } else { Ok(Expr::ListLit(items, open_span)) },
-            _ => if items.len() == 1 { Ok(items.remove(0)) } else { Ok(Expr::ListLit(items, open_span)) },
+            Some(ValueType::List) => {
+                if !has_spread && items.len() == 1 && matches!(items[0], Expr::ListLit(_, _)) {
+                    Ok(items.remove(0))
+                } else {
+                    Ok(Expr::ListLit(items, open_span))
+                }
+            }
+            _ => {
+                if !has_spread && items.len() == 1 {
+                    Ok(items.remove(0))
+                } else {
+                    Ok(Expr::ListLit(items, open_span))
+                }
+            }
         }
     }
 
@@ -1222,13 +1235,25 @@ impl Parser {
                 self.expect(TokenKind::RBrace)?;
                 Ok(Expr::Match { scrutinee: Box::new(scrutinee), arms, span: tok.span })
             }
+            TokenKind::Ident(s) if self.peek_at(1).is_some_and(|t| t.kind == TokenKind::FatArrow) => {
+                self.advance();
+                let arrow_span = self.advance().span;
+                let body = self.parse_ternary(true, true)?;
+                Ok(Expr::Lambda { param: s, body: Box::new(body), span: arrow_span })
+            }
             TokenKind::Ident(s) => { self.advance(); Ok(Expr::Ident(s, tok.span)) }
             TokenKind::LParen => { self.advance(); let e = self.parse_expr()?; self.expect(TokenKind::RParen)?; Ok(e) }
             TokenKind::LBracket => {
                 self.advance();
                 let mut items = Vec::new();
                 while !self.is_eof() && self.peek().kind != TokenKind::RBracket {
-                    items.push(self.parse_expr()?);
+                    if self.peek().kind == TokenKind::DotDotDot {
+                        let sp = self.advance().span;
+                        let inner = self.parse_expr()?;
+                        items.push(Expr::Spread { expr: Box::new(inner), span: sp });
+                    } else {
+                        items.push(self.parse_expr()?);
+                    }
                     if self.peek().kind == TokenKind::Comma { self.advance(); } else { break; }
                 }
                 self.expect(TokenKind::RBracket)?;

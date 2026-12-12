@@ -114,6 +114,8 @@ pub enum BinaryOp { Add, Sub, Mul, Div, Mod, Pow, In, NotIn, Eq, Neq, Lt, Gt, Lt
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
+    Spread { expr: Box<Expr>, span: Span },
+    Lambda { param: String, body: Box<Expr>, span: Span },
     Int(i64, Span), Float(f64, Span), Str(String, Span), RawStr(String, Span),
     Bool(bool, Span), Null(Span), Ident(String, Span), TypeDefault(ValueType, Span),
     ListLit(Vec<Expr>, Span), DicLit(Vec<(Expr, Expr)>, Span), FString(Vec<FStrPart>, Span),
@@ -145,6 +147,7 @@ pub enum Expr {
 impl Expr {
     pub fn span(&self) -> Span {
         match self {
+            Expr::Spread { span, .. } | Expr::Lambda { span, .. } => *span,
             Expr::Int(_, s) | Expr::Float(_, s) | Expr::Str(_, s) | Expr::RawStr(_, s)
             | Expr::Bool(_, s) | Expr::Null(s) | Expr::Ident(_, s) | Expr::TypeDefault(_, s)
             | Expr::ListLit(_, s) | Expr::DicLit(_, s) | Expr::FString(_, s)

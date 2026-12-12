@@ -1,0 +1,5 @@
+error[E0004]: Assertion failed: intentional failure
+  --> /home/root1/SpadeScript/stress_complex_suite/core/n04_assert_fails.ss:3:1
+   |
+ 3 | assert[1 = 2, "intentional failure"];
+   | ^

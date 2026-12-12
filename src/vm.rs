@@ -1705,6 +1705,8 @@ impl<'a, H: HostIo> Vm<'a, H> {
                     "remove" => BuiltinKind::ListRemove, "clear" => BuiltinKind::ListClear,
                     "sort" => BuiltinKind::ListSort, "len" | "length" => BuiltinKind::Len,
                     "insert" => BuiltinKind::List1BasedInsert,
+                    "Filter" | "filter" => BuiltinKind::ListFilter,
+                    "Map" | "map" => BuiltinKind::ListMap,
                     _ => return Err(SpadeError::runtime(format!("List has no method '{field}'"))),
                 };
                 Ok(Value::BoundMethod(Rc::new((obj, MethodTarget::Builtin(kind)))))
@@ -2400,6 +2402,41 @@ impl<'a, H: HostIo> Vm<'a, H> {
                 let s = receiver.as_ref().map(|v| v.to_spade_string()).unwrap_or_default();
                 let v = s.trim().parse::<f64>().map_err(|_| SpadeError::runtime(format!("Cannot parse '{s}' as float")))?;
                 Ok(Value::Float(v))
+            }
+            BuiltinKind::ListFilter => {
+                let Some(Value::List(list)) = receiver else { return Err(SpadeError::runtime("Expected list")); };
+                let pred = args.into_iter().next().ok_or_else(|| SpadeError::runtime("Filter expects a predicate function"))?;
+                let items = list.borrow().to_vec_cloned();
+                let mut kept = Vec::new();
+                for item in items {
+                    let depth_before = self.frames.len();
+                    match &pred {
+                        Value::Function(fn_idx) => self.invoke_fn_slice(*fn_idx, std::slice::from_ref(&item))?,
+                        other => self.invoke_value(other.clone(), vec![item.clone()], Vec::new())?,
+                    }
+                    self.run_until_depth(depth_before)?;
+                    let res = self.stack.pop().unwrap_or(Value::Null);
+                    if res.is_truthy() {
+                        kept.push(item);
+                    }
+                }
+                Ok(self.gc.alloc_list(kept))
+            }
+            BuiltinKind::ListMap => {
+                let Some(Value::List(list)) = receiver else { return Err(SpadeError::runtime("Expected list")); };
+                let mapper = args.into_iter().next().ok_or_else(|| SpadeError::runtime("Map expects a function"))?;
+                let items = list.borrow().to_vec_cloned();
+                let mut mapped = Vec::new();
+                for item in items {
+                    let depth_before = self.frames.len();
+                    match &mapper {
+                        Value::Function(fn_idx) => self.invoke_fn_slice(*fn_idx, &[item])?,
+                        other => self.invoke_value(other.clone(), vec![item], Vec::new())?,
+                    }
+                    self.run_until_depth(depth_before)?;
+                    mapped.push(self.stack.pop().unwrap_or(Value::Null));
+                }
+                Ok(self.gc.alloc_list(mapped))
             }
             BuiltinKind::ListSort => {
                 let Some(Value::List(list)) = receiver else { return Err(SpadeError::runtime("Expected list")); };

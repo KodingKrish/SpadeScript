@@ -391,3 +391,63 @@ Automatically generated and updated whenever SpadeScript finishes compiling.
 - **Syntax:** `define bottom[] { ... }`
 - **Easy explanation:** Performs bottom in the SpadeScript runtime/language.
 
+
+## Added Functions
+
+### `ack`
+
+- **Category:** Script Function
+- **Syntax:** `define ack[m, n] { ... }`
+- **Easy explanation:** Performs ack in the SpadeScript runtime/language.
+
+### `fib`
+
+- **Category:** Script Function
+- **Syntax:** `define fib[n] { ... }`
+- **Easy explanation:** EXPECT: 65535
+
+### `hanoi`
+
+- **Category:** Script Function
+- **Syntax:** `define hanoi[n] { ... }`
+- **Easy explanation:** Performs hanoi in the SpadeScript runtime/language.
+
+
+## Added Functions
+
+### `collatz`
+
+- **Category:** Script Function
+- **Syntax:** `define collatz[start] { ... }`
+- **Easy explanation:** EXPECT: 46
+
+### `count_primes`
+
+- **Category:** Script Function
+- **Syntax:** `define count_primes[limit] { ... }`
+- **Easy explanation:** Performs count primes in the SpadeScript runtime/language.
+
+### `gcd`
+
+- **Category:** Script Function
+- **Syntax:** `define gcd[a, b] { ... }`
+- **Easy explanation:** Performs gcd in the SpadeScript runtime/language.
+
+
+## Added Functions
+
+### `bump`
+
+- **Category:** Script Function
+- **Syntax:** `define bump[] { ... }`
+- **Easy explanation:** Performs bump in the SpadeScript runtime/language.
+
+
+## Added Functions
+
+### `sumto`
+
+- **Category:** Script Function
+- **Syntax:** `define sumto[n] { ... }`
+- **Easy explanation:** EXPECT: 12502500
+

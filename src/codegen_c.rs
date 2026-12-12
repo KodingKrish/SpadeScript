@@ -424,6 +424,16 @@ static void ss_timer_clear(SSVal idv) {
     for (int i = 0; i < 64; i++) if (ss_timers[i].active && strcmp(ss_timers[i].id, id) == 0) ss_timers[i].active = false;
 }
 static uint64_t ss_rng_state = 0;
+static uint64_t ss_splitmix64(uint64_t x) {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+}
+static void ss_seed_rng(SSVal seedv) {
+    uint64_t s = (seedv.tag == SS_INT) ? (uint64_t)seedv.as.i : (uint64_t)seedv.as.f;
+    ss_rng_state = ss_splitmix64(s);
+}
 static SSVal ss_random(SSVal minv, SSVal maxv) {
     int64_t lo = minv.as.i, hi = maxv.as.i;
     if (lo > hi) ss_throw("random min > max");
@@ -533,6 +543,7 @@ struct CCodegen {
     tmp_id: usize,
     local_scopes: Vec<HashSet<String>>,
     unboxed_ints: HashSet<String>,
+    locked_vars: HashSet<String>,
 }
 
 impl CCodegen {
@@ -550,6 +561,7 @@ impl CCodegen {
             tmp_id: 0,
             local_scopes: Vec::new(),
             unboxed_ints: HashSet::new(),
+            locked_vars: HashSet::new(),
         }
     }
 
@@ -808,9 +820,14 @@ impl CCodegen {
                     let _ = writeln!(self.out, "{pad}SSVal v_{name} = {rhs};");
                 }
             }
-            Stmt::LockVar { .. } => {}
+            Stmt::LockVar { name, .. } => {
+                self.locked_vars.insert(name.clone());
+            }
             Stmt::Assign { target, value, .. } => match target {
                 AssignTarget::Var(name) => {
+                    if self.locked_vars.contains(name) {
+                        let _ = writeln!(self.out, "{pad}ss_throw(\"Cannot assign to locked variable\");");
+                    }
                     if self.unboxed_ints.contains(name) {
                         if let Expr::Binary { left, op, right, .. } = value
                             && let (Expr::Ident(ln, _), Expr::Int(d, _)) = (left.as_ref(), right.as_ref())
@@ -1021,7 +1038,22 @@ impl CCodegen {
                     _ => e,
                 }
             }
-            Expr::Random { min, max, .. } => format!("ss_random({}, {})", self.emit_expr(min)?, self.emit_expr(max)?),
+            Expr::Spread { span, .. } | Expr::Lambda { span, .. } => {
+                return Err(SpadeError::compile(
+                    "Native AOT build does not yet support spread/lambda expressions; use `spadescript run`",
+                    Some(*span),
+                ));
+            }
+            Expr::Random { min, max, seed, .. } => {
+                let min_c = self.emit_expr(min)?;
+                let max_c = self.emit_expr(max)?;
+                if let Some(se) = seed {
+                    let seed_c = self.emit_expr(se)?;
+                    format!("({{ ss_seed_rng({seed_c}); ss_random({min_c}, {max_c}); }})")
+                } else {
+                    format!("ss_random({min_c}, {max_c})")
+                }
+            }
             Expr::TimerRead { id, .. } => format!("ss_timer_read({})", self.emit_expr(id)?),
             Expr::TimerCmd { id, action, .. } => {
                 let idc = self.emit_expr(id)?;
@@ -1030,7 +1062,17 @@ impl CCodegen {
             }
             Expr::Member { object, field, .. } => {
                 let o = self.emit_expr(object)?;
-                format!("ss_dic_get(({o}).as.dic, {field:?})")
+                if field == "Filter" || field == "filter" || field == "Map" || field == "map" {
+                    return Err(SpadeError::compile(
+                        format!("Native AOT build does not yet support '.{field}'; use `spadescript run`"),
+                        Some(expr.span()),
+                    ));
+                }
+                if field == "dic" {
+                    o
+                } else {
+                    format!("ss_dic_get(({o}).as.dic, {field:?})")
+                }
             }
             Expr::BracketCall { callee, args, .. } => {
                 if let Expr::Member { object, field, .. } = callee.as_ref() {
@@ -1060,6 +1102,12 @@ impl CCodegen {
                     }
                     match name.as_str() {
                         "gc" => return Ok("({ ss_arena_reset(); ss_int(0); })".to_string()),
+                        "wait" | "branch_event" | "error" => {
+                            return Err(SpadeError::compile(
+                                format!("Native AOT build does not yet support '{name}'; use `spadescript run`"),
+                                Some(expr.span()),
+                            ));
+                        }
                         "write" => {
                             let a0 = match args.first() { Some(CallArg::Positional(e) | CallArg::Named { value: e, .. }) => self.emit_expr(e)?, None => "ss_str(\"\")".into() };
                             return Ok(format!("ss_write({a0})"));
