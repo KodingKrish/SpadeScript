@@ -105,7 +105,7 @@ impl Compiler {
         Ok(())
     }
 
-    fn emit_default_for_type(&self, ty: ValueType, chunk: &mut Chunk, span: Span) {
+    fn emit_default_for_type(&self, ty: &ValueType, chunk: &mut Chunk, span: Span) {
         match ty {
             ValueType::Str => { let c = chunk.add_const(Constant::Str(String::new())); chunk.emit(OpCode::LoadConst(c), span.line, span.col); }
             ValueType::Int => { let c = chunk.add_const(Constant::Int(0)); chunk.emit(OpCode::LoadConst(c), span.line, span.col); }
@@ -115,6 +115,7 @@ impl Compiler {
             ValueType::Raw => { let c = chunk.add_const(Constant::Raw(Vec::new())); chunk.emit(OpCode::LoadConst(c), span.line, span.col); }
             ValueType::List => { chunk.emit(OpCode::MakeList(0), span.line, span.col); }
             ValueType::Dic => { chunk.emit(OpCode::MakeDic(0), span.line, span.col); }
+            ValueType::Custom(_) => { let c = chunk.add_const(Constant::Null); chunk.emit(OpCode::LoadConst(c), span.line, span.col); }
         }
     }
 
@@ -124,7 +125,7 @@ impl Compiler {
                 match init {
                     Some(expr) => self.compile_expr(expr, chunk)?,
                     None => match forced_type {
-                        Some(t) => self.emit_default_for_type(*t, chunk, *span),
+                        Some(t) => self.emit_default_for_type(t, chunk, *span),
                         None => { let c = chunk.add_const(Constant::Null); chunk.emit(OpCode::LoadConst(c), span.line, span.col); }
                     },
                 }
@@ -136,9 +137,9 @@ impl Compiler {
                         if let Some(top) = self.local_scopes.last_mut() { top.insert(name.clone(), s); }
                         s
                     };
-                    chunk.emit(OpCode::DeclareLocal { slot, locked: *locked, forced_type: *forced_type }, span.line, span.col);
+                    chunk.emit(OpCode::DeclareLocal { slot, locked: *locked, forced_type: forced_type.clone() }, span.line, span.col);
                 } else {
-                    chunk.emit(OpCode::DeclareVar { name: name.clone(), visibility: *visibility, locked: *locked, forced_type: *forced_type }, span.line, span.col);
+                    chunk.emit(OpCode::DeclareVar { name: name.clone(), visibility: *visibility, locked: *locked, forced_type: forced_type.clone() }, span.line, span.col);
                     if let Some(lbl) = label {
                         chunk.emit(OpCode::BindLabelAlias { label: lbl.clone(), target: name.clone() }, span.line, span.col);
                     }
@@ -401,7 +402,7 @@ impl Compiler {
                     for s in &decl.body {
                         if let Stmt::VarDecl { visibility: Visibility::Private, name, init: Some(init_expr), forced_type, .. } = s {
                             if is_static_expr(init_expr) { self.compile_expr(init_expr, chunk)?; prepop_keys.push(name.clone()); }
-                            else if let Some(ft) = forced_type { self.emit_default_for_type(*ft, chunk, decl.span); prepop_keys.push(name.clone()); }
+                            else if let Some(ft) = forced_type { self.emit_default_for_type(ft, chunk, decl.span); prepop_keys.push(name.clone()); }
                         }
                     }
                     if !prepop_keys.is_empty() {
@@ -414,7 +415,7 @@ impl Compiler {
                     Some(e) => self.compile_expr(e, chunk)?,
                     None => { let c = chunk.add_const(Constant::Null); chunk.emit(OpCode::LoadConst(c), span.line, span.col); }
                 }
-                chunk.emit(OpCode::Return(*ret_type), span.line, span.col);
+                chunk.emit(OpCode::Return(ret_type.clone()), span.line, span.col);
             }
             Stmt::ProgramInit { name, body, label, span } => {
                 let decl = FnDecl { visibility: Visibility::Public, name: name.clone(), params: Vec::new(), body: body.clone(), subfunctions: Vec::new(), label: label.clone(), span: *span , attributes: Vec::new()};
@@ -612,7 +613,7 @@ impl Compiler {
             Expr::Str(s, _) | Expr::RawStr(s, _) => { let c = chunk.add_const(Constant::Str(s.clone())); chunk.emit(OpCode::LoadConst(c), span.line, span.col); }
             Expr::Bool(b, _) => { let c = chunk.add_const(Constant::Bool(*b)); chunk.emit(OpCode::LoadConst(c), span.line, span.col); }
             Expr::Null(_) => { let c = chunk.add_const(Constant::Null); chunk.emit(OpCode::LoadConst(c), span.line, span.col); }
-            Expr::TypeDefault(t, _) => self.emit_default_for_type(*t, chunk, span),
+            Expr::TypeDefault(t, _) => self.emit_default_for_type(t, chunk, span),
             Expr::Ident(name, _) => {
                 if let Some(slot) = self.lookup_local(name) { chunk.emit(OpCode::LoadLocal(slot), span.line, span.col); }
                 else { chunk.emit(OpCode::LoadVar(name.clone()), span.line, span.col); }
@@ -896,7 +897,7 @@ impl Compiler {
                 for a in args { self.compile_expr(&a.value, chunk)?; keys.push(a.key.clone()); }
                 chunk.emit(OpCode::FileOp(keys), span.line, span.col);
             }
-            Expr::Cast { expr, target, .. } => { self.compile_expr(expr, chunk)?; chunk.emit(OpCode::Cast(*target), span.line, span.col); }
+            Expr::Cast { expr, target, .. } => { self.compile_expr(expr, chunk)?; chunk.emit(OpCode::Cast(target.clone()), span.line, span.col); }
             Expr::Random { min, max, seed, .. } => {
                 self.compile_expr(min, chunk)?; self.compile_expr(max, chunk)?;
                 if let Some(se) = seed {
@@ -947,10 +948,10 @@ fn compile_nodefig_to_fn(nf: &NodeFigDef) -> FnDecl {
     for item in &nf.items {
         if let NodeFigItem::VarNode { name, ty, label } = item {
             if !name.is_empty() && declared_vars.insert(name.clone()) {
-                body.push(Stmt::VarDecl { visibility: Visibility::Private, locked: false, name: name.clone(), forced_type: *ty, init: ty.map(|t| Expr::TypeDefault(t, sp)), label: label.clone(), span: sp , attributes: Vec::new()});
+                body.push(Stmt::VarDecl { visibility: Visibility::Private, locked: false, name: name.clone(), forced_type: ty.clone(), init: ty.as_ref().map(|t| Expr::TypeDefault(t.clone(), sp)), label: label.clone(), span: sp , attributes: Vec::new()});
             }
             if let Some(lbl) = label && declared_vars.insert(lbl.clone()) {
-                body.push(Stmt::VarDecl { visibility: Visibility::Private, locked: false, name: lbl.clone(), forced_type: *ty, init: ty.map(|t| Expr::TypeDefault(t, sp)), label: None, span: sp , attributes: Vec::new()});
+                body.push(Stmt::VarDecl { visibility: Visibility::Private, locked: false, name: lbl.clone(), forced_type: ty.clone(), init: ty.as_ref().map(|t| Expr::TypeDefault(t.clone(), sp)), label: None, span: sp , attributes: Vec::new()});
             }
         }
     }

@@ -227,15 +227,29 @@ fn vis_to_u8(v: Visibility) -> u8 { match v { Visibility::Default => 0, Visibili
 fn u8_to_vis(v: u8) -> Result<Visibility, SpadeError> {
     match v { 0 => Ok(Visibility::Default), 1 => Ok(Visibility::Private), 2 => Ok(Visibility::Public), 3 => Ok(Visibility::Global), _ => Err(SpadeError::compile("Invalid visibility", None)) }
 }
-fn ty_to_u8(t: ValueType) -> u8 {
-    match t { ValueType::Str => 0, ValueType::Int => 1, ValueType::List => 2, ValueType::Dic => 3, ValueType::Raw => 4, ValueType::Float => 5, ValueType::Null => 6, ValueType::Bool => 7 }
+fn ty_to_u8(t: &ValueType) -> u8 {
+    match t {
+        ValueType::Str => 0, ValueType::Int => 1, ValueType::List => 2, ValueType::Dic => 3,
+        ValueType::Raw => 4, ValueType::Float => 5, ValueType::Null => 6, ValueType::Bool => 7,
+        ValueType::Custom(_) => 8,
+    }
 }
-fn u8_to_ty(v: u8) -> Result<ValueType, SpadeError> {
-    match v {
+fn write_ty_spec(t: &ValueType, buf: &mut Vec<u8>) {
+    match t {
+        ValueType::Custom(s) => { buf.push(8); write_str(s, buf); }
+        builtin => buf.push(ty_to_u8(builtin)),
+    }
+}
+fn read_ty_spec(r: &mut ByteReader<'_>) -> Result<ValueType, SpadeError> {
+    match r.read_u8()? {
         0 => Ok(ValueType::Str), 1 => Ok(ValueType::Int), 2 => Ok(ValueType::List), 3 => Ok(ValueType::Dic),
         4 => Ok(ValueType::Raw), 5 => Ok(ValueType::Float), 6 => Ok(ValueType::Null), 7 => Ok(ValueType::Bool),
-        _ => Err(SpadeError::compile("Invalid ValueType", None)),
+        8 => Ok(ValueType::Custom(r.read_str()?)),
+        _ => Err(SpadeError::compile("Invalid ValueType byte", None)),
     }
+}
+fn read_opt_ty_spec(r: &mut ByteReader<'_>) -> Result<Option<ValueType>, SpadeError> {
+    if r.read_u8()? == 1 { Ok(Some(read_ty_spec(r)?)) } else { Ok(None) }
 }
 fn write_u64(v: u64, buf: &mut Vec<u8>) { buf.extend_from_slice(&v.to_le_bytes()); }
 fn write_i64(v: i64, buf: &mut Vec<u8>) { buf.extend_from_slice(&v.to_le_bytes()); }
@@ -274,7 +288,7 @@ fn write_op(op: &OpCode, buf: &mut Vec<u8>) {
         OpCode::LoadVar(s) => { buf.push(4); write_str(s, buf); }
         OpCode::DeclareVar { name, visibility, locked, forced_type } => {
             buf.push(5); write_str(name, buf); buf.push(vis_to_u8(*visibility)); buf.push(u8::from(*locked));
-            match forced_type { Some(t) => { buf.push(1); buf.push(ty_to_u8(*t)); } None => buf.push(0) }
+            match forced_type { Some(t) => { buf.push(1); write_ty_spec(t, buf); } None => buf.push(0) }
         }
         OpCode::StoreVar(s) => { buf.push(6); write_str(s, buf); }
         OpCode::LockVar(s) => { buf.push(7); write_str(s, buf); }
@@ -297,7 +311,7 @@ fn write_op(op: &OpCode, buf: &mut Vec<u8>) {
             buf.push(30); write_u64(*pos_argc as u64, buf); write_u64(named_keys.len() as u64, buf);
             for k in named_keys { write_str(k, buf); }
         }
-        OpCode::Cast(t) => { buf.push(31); buf.push(ty_to_u8(*t)); }
+        OpCode::Cast(t) => { buf.push(31); write_ty_spec(t, buf); }
         OpCode::FileOp(keys) => { buf.push(32); write_u64(keys.len() as u64, buf); for k in keys { write_str(k, buf); } }
         OpCode::Random => buf.push(33), OpCode::TimerRead => buf.push(34),
         OpCode::TimerCmd(act) => { buf.push(35); write_str(act, buf); }
@@ -311,14 +325,14 @@ fn write_op(op: &OpCode, buf: &mut Vec<u8>) {
         }
         OpCode::PushTry { catch_ip, err_var } => { buf.push(41); write_u64(*catch_ip as u64, buf); write_str(err_var, buf); }
         OpCode::PopTry => buf.push(42),
-        OpCode::Return(rt) => { buf.push(43); match rt { Some(t) => { buf.push(1); buf.push(ty_to_u8(*t)); } None => buf.push(0) } }
+        OpCode::Return(rt) => { buf.push(43); match rt { Some(t) => { buf.push(1); write_ty_spec(t, buf); } None => buf.push(0) } }
         OpCode::Import(m) => { buf.push(44); write_str(m, buf); }
         OpCode::RunEvent(e) => { buf.push(45); write_str(e, buf); }
         OpCode::Pop => buf.push(46), OpCode::Halt => buf.push(47),
         OpCode::LoadLocal(s) => { buf.push(48); write_u64(*s as u64, buf); }
         OpCode::DeclareLocal { slot, locked, forced_type } => {
             buf.push(49); write_u64(*slot as u64, buf); buf.push(u8::from(*locked));
-            match forced_type { Some(t) => { buf.push(1); buf.push(ty_to_u8(*t)); } None => buf.push(0) }
+            match forced_type { Some(t) => { buf.push(1); write_ty_spec(t, buf); } None => buf.push(0) }
         }
         OpCode::StoreLocal(s) => { buf.push(50); write_u64(*s as u64, buf); }
         OpCode::LockLocal(s) => { buf.push(51); write_u64(*s as u64, buf); }
@@ -411,7 +425,7 @@ fn read_op(r: &mut ByteReader<'_>) -> Result<OpCode, SpadeError> {
         4 => OpCode::LoadVar(r.read_str()?),
         5 => OpCode::DeclareVar {
             name: r.read_str()?, visibility: u8_to_vis(r.read_u8()?)?, locked: r.read_u8()? != 0,
-            forced_type: if r.read_u8()? == 1 { Some(u8_to_ty(r.read_u8()?)?) } else { None },
+            forced_type: read_opt_ty_spec(r)?,
         },
         6 => OpCode::StoreVar(r.read_str()?), 7 => OpCode::LockVar(r.read_str()?),
         8 => OpCode::BindLabelAlias { label: r.read_str()?, target: r.read_str()? },
@@ -430,7 +444,7 @@ fn read_op(r: &mut ByteReader<'_>) -> Result<OpCode, SpadeError> {
             let mut named_keys = Vec::with_capacity(n); for _ in 0..n { named_keys.push(r.read_str()?); }
             OpCode::Call { pos_argc, named_keys }
         }
-        31 => OpCode::Cast(u8_to_ty(r.read_u8()?)?),
+        31 => OpCode::Cast(read_ty_spec(r)?),
         32 => { let n = r.read_checked_count(8)?; let mut keys = Vec::with_capacity(n); for _ in 0..n { keys.push(r.read_str()?); } OpCode::FileOp(keys) }
         33 => OpCode::Random, 34 => OpCode::TimerRead, 35 => OpCode::TimerCmd(r.read_str()?),
         36 => OpCode::KeyQuery(r.read_str()?), 37 => OpCode::MouseQuery(r.read_str()?),
@@ -438,13 +452,13 @@ fn read_op(r: &mut ByteReader<'_>) -> Result<OpCode, SpadeError> {
         40 => OpCode::JumpSource { site_id: r.read_usize()?, stop_at: if r.read_u8()? == 1 { Some(r.read_usize()?) } else { None } },
         41 => OpCode::PushTry { catch_ip: r.read_usize()?, err_var: r.read_str()? },
         42 => OpCode::PopTry,
-        43 => OpCode::Return(if r.read_u8()? == 1 { Some(u8_to_ty(r.read_u8()?)?) } else { None }),
+        43 => OpCode::Return(read_opt_ty_spec(r)?),
         44 => OpCode::Import(r.read_str()?), 45 => OpCode::RunEvent(r.read_str()?),
         46 => OpCode::Pop, 47 => OpCode::Halt,
         48 => OpCode::LoadLocal(r.read_usize()?),
         49 => OpCode::DeclareLocal {
             slot: r.read_usize()?, locked: r.read_u8()? != 0,
-            forced_type: if r.read_u8()? == 1 { Some(u8_to_ty(r.read_u8()?)?) } else { None },
+            forced_type: read_opt_ty_spec(r)?,
         },
         50 => OpCode::StoreLocal(r.read_usize()?), 51 => OpCode::LockLocal(r.read_usize()?),
         52 => OpCode::Call0, 53 => OpCode::Call1, 54 => OpCode::Call2,

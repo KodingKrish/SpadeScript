@@ -462,7 +462,133 @@ static SSVal ss_input(SSVal p) {
     size_t n = strlen(buf); while (n > 0 && (buf[n-1] == '\n' || buf[n-1] == '\r')) buf[--n] = '\0';
     return ss_str(buf);
 }
+
+#ifdef _WIN32
+#define SS_EXPORT __declspec(dllexport)
+#else
+#define SS_EXPORT __attribute__((visibility("default")))
+#endif
+
+#ifndef SPADE_C_VALUE_DEFINED
+#define SPADE_C_VALUE_DEFINED
+typedef enum {
+    SPADE_C_NULL = 0, SPADE_C_INT = 1, SPADE_C_FLOAT = 2, SPADE_C_BOOL = 3,
+    SPADE_C_STR = 4, SPADE_C_VEC2 = 5, SPADE_C_VEC3 = 6, SPADE_C_PTR = 7
+} SpadeCTag;
+
+typedef struct SpadeCValue {
+    uint8_t tag;
+    union { int64_t i; double f; bool b; const char *s; double vec[3]; uint64_t handle; } val;
+} SpadeCValue;
+#endif
+
+static inline SSVal ss_from_cval(SpadeCValue cv) {
+    switch (cv.tag) {
+        case SPADE_C_INT: return ss_int(cv.val.i);
+        case SPADE_C_FLOAT: return ss_float(cv.val.f);
+        case SPADE_C_BOOL: return ss_bool(cv.val.b);
+        case SPADE_C_STR: return ss_str(cv.val.s ? cv.val.s : "");
+        case SPADE_C_VEC2: {
+            SSList *l = ss_list_new_cap(2);
+            ss_list_push(l, ss_float(cv.val.vec[0]));
+            ss_list_push(l, ss_float(cv.val.vec[1]));
+            return ss_list_val(l);
+        }
+        case SPADE_C_VEC3: {
+            SSList *l = ss_list_new_cap(3);
+            ss_list_push(l, ss_float(cv.val.vec[0]));
+            ss_list_push(l, ss_float(cv.val.vec[1]));
+            ss_list_push(l, ss_float(cv.val.vec[2]));
+            return ss_list_val(l);
+        }
+        default: return ss_null();
+    }
+}
+
+static inline SpadeCValue ss_to_cval(SSVal v) {
+    SpadeCValue out;
+    memset(&out, 0, sizeof(out));
+    switch (v.tag) {
+        case SS_NULL: out.tag = SPADE_C_NULL; break;
+        case SS_INT: out.tag = SPADE_C_INT; out.val.i = v.as.i; break;
+        case SS_FLOAT: out.tag = SPADE_C_FLOAT; out.val.f = v.as.f; break;
+        case SS_BOOL: out.tag = SPADE_C_BOOL; out.val.b = v.as.b; break;
+        case SS_STR: out.tag = SPADE_C_STR; out.val.s = v.as.s ? v.as.s : ""; break;
+        case SS_LIST:
+            if (v.as.list && v.as.list->len == 2) {
+                SSVal x = v.as.list->items[0], y = v.as.list->items[1];
+                out.tag = SPADE_C_VEC2;
+                out.val.vec[0] = (x.tag == SS_FLOAT) ? x.as.f : (double)x.as.i;
+                out.val.vec[1] = (y.tag == SS_FLOAT) ? y.as.f : (double)y.as.i;
+            } else if (v.as.list && v.as.list->len == 3) {
+                SSVal x = v.as.list->items[0], y = v.as.list->items[1], z = v.as.list->items[2];
+                out.tag = SPADE_C_VEC3;
+                out.val.vec[0] = (x.tag == SS_FLOAT) ? x.as.f : (double)x.as.i;
+                out.val.vec[1] = (y.tag == SS_FLOAT) ? y.as.f : (double)y.as.i;
+                out.val.vec[2] = (z.tag == SS_FLOAT) ? z.as.f : (double)z.as.i;
+            } else {
+                out.tag = SPADE_C_STR;
+                out.val.s = ss_to_cstr(v);
+            }
+            break;
+        default:
+            out.tag = SPADE_C_STR;
+            out.val.s = ss_to_cstr(v);
+            break;
+    }
+    return out;
+}
 "#;
+
+
+fn is_exported_fn(d: &FnDecl) -> bool {
+    matches!(d.visibility, Visibility::Public | Visibility::Global)
+        || d.attributes.iter().any(|a| a.name == "Export")
+}
+
+pub fn compile_to_c_header(src: &str, base_dir: Option<&Path>) -> Result<String, SpadeError> {
+    let tokens = Lexer::new(src).tokenize()?;
+    let program = Parser::new(tokens).parse_program()?;
+    let mut cg = CCodegen::new(base_dir.map(|p| p.to_path_buf()));
+    let mut flat = Vec::new();
+    cg.flatten_imports(&program.statements, base_dir, &mut flat)?;
+    let mut dp = Program { statements: flat };
+    crate::desugar::desugar_program(&mut dp)?;
+
+    let mut hdr = String::new();
+    hdr.push_str("#ifndef SPADESCRIPT_LIB_H\n#define SPADESCRIPT_LIB_H\n\n");
+    hdr.push_str("#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n\n");
+    hdr.push_str("#ifdef _WIN32\n#define SS_LIB_API __declspec(dllimport)\n#else\n#define SS_LIB_API\n#endif\n\n");
+    hdr.push_str("#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n");
+    hdr.push_str("#ifndef SPADE_C_VALUE_DEFINED\n#define SPADE_C_VALUE_DEFINED\n");
+    hdr.push_str("typedef enum {\n");
+    hdr.push_str("    SPADE_C_NULL = 0, SPADE_C_INT = 1, SPADE_C_FLOAT = 2, SPADE_C_BOOL = 3,\n");
+    hdr.push_str("    SPADE_C_STR = 4, SPADE_C_VEC2 = 5, SPADE_C_VEC3 = 6, SPADE_C_PTR = 7\n");
+    hdr.push_str("} SpadeCTag;\n\n");
+    hdr.push_str("typedef struct SpadeCValue {\n");
+    hdr.push_str("    uint8_t tag;\n");
+    hdr.push_str("    union { int64_t i; double f; bool b; const char *s; double vec[3]; uint64_t handle; } val;\n");
+    hdr.push_str("} SpadeCValue;\n#endif\n\n");
+    hdr.push_str("static inline SpadeCValue spade_c_null(void) { SpadeCValue v = {0}; return v; }\n");
+    hdr.push_str("static inline SpadeCValue spade_c_int(int64_t x) { SpadeCValue v = {0}; v.tag = SPADE_C_INT; v.val.i = x; return v; }\n");
+    hdr.push_str("static inline SpadeCValue spade_c_float(double x) { SpadeCValue v = {0}; v.tag = SPADE_C_FLOAT; v.val.f = x; return v; }\n");
+    hdr.push_str("static inline SpadeCValue spade_c_bool(bool b) { SpadeCValue v = {0}; v.tag = SPADE_C_BOOL; v.val.b = b; return v; }\n");
+    hdr.push_str("static inline SpadeCValue spade_c_str(const char *s) { SpadeCValue v = {0}; v.tag = SPADE_C_STR; v.val.s = s; return v; }\n\n");
+    hdr.push_str("SS_LIB_API void spadescript_init(void);\n");
+    hdr.push_str("SS_LIB_API int spadescript_entry(void);\n");
+    hdr.push_str("SS_LIB_API SpadeCValue spadescript_call(const char *name, const SpadeCValue *args, size_t argc);\n\n");
+
+    for s in &dp.statements {
+        if let Stmt::DefineFn(d) = s
+            && is_exported_fn(d)
+        {
+            let _ = writeln!(hdr, "/* Exported SpadeScript function: {} (arity {}) */", d.name, d.params.len());
+            let _ = writeln!(hdr, "SS_LIB_API SpadeCValue ss_cval_{}(const SpadeCValue *args, size_t argc);", d.name);
+        }
+    }
+    hdr.push_str("\n#ifdef __cplusplus\n}\n#endif\n\n#endif /* SPADESCRIPT_LIB_H */\n");
+    Ok(hdr)
+}
 
 pub fn compile_to_c(src: &str, base_dir: Option<&Path>) -> Result<String, SpadeError> {
     let tokens = Lexer::new(src).tokenize()?;
@@ -610,6 +736,9 @@ impl CCodegen {
         let mut flat = Vec::new();
         let bd = self.base_dir.clone();
         self.flatten_imports(&program.statements, bd.as_deref(), &mut flat)?;
+        let mut desugared_prog = Program { statements: flat };
+        crate::desugar::desugar_program(&mut desugared_prog)?;
+        let flat = desugared_prog.statements;
 
         let mut top_stmts = Vec::new();
         let mut fn_decls = Vec::new();
@@ -686,10 +815,54 @@ impl CCodegen {
         self.local_scopes.pop();
         let _ = writeln!(self.out, "}}");
 
-        let _ = writeln!(self.out, "int main(void) {{");
-        let _ = writeln!(self.out, "  ss_top_level();");
+        let _ = writeln!(self.out, "static int ss_is_initialized = 0;");
+        let _ = writeln!(self.out, "SS_EXPORT void spadescript_init(void) {{");
+        let _ = writeln!(self.out, "  if (!ss_is_initialized) {{ ss_is_initialized = 1; ss_top_level(); }}");
+        let _ = writeln!(self.out, "}}");
+
+        let mut exported_fns = Vec::new();
+        for d in &fn_decls {
+            if is_exported_fn(d) {
+                exported_fns.push(d);
+                let params_sig: Vec<String> = d.params.iter().map(|p| {
+                    let n = match p { ParamSpec::Positional(s) => s, ParamSpec::NamedAlias { local_name, .. } => local_name };
+                    format!("SSVal v_{n}")
+                }).collect();
+                let sig_str = if params_sig.is_empty() { "void".to_string() } else { params_sig.join(", ") };
+                let arg_names: Vec<String> = d.params.iter().map(|p| {
+                    let n = match p { ParamSpec::Positional(s) => s, ParamSpec::NamedAlias { local_name, .. } => local_name };
+                    format!("v_{n}")
+                }).collect();
+                let _ = writeln!(self.out, "SS_EXPORT SSVal ss_fn_{}({sig_str}) {{", d.name);
+                let _ = writeln!(self.out, "  spadescript_init();");
+                let _ = writeln!(self.out, "  return fn_{}({});", d.name, arg_names.join(", "));
+                let _ = writeln!(self.out, "}}");
+
+                let cval_args: Vec<String> = (0..d.params.len())
+                    .map(|idx| format!("({idx} < argc ? ss_from_cval(args[{idx}]) : ss_null())"))
+                    .collect();
+                let _ = writeln!(self.out, "SS_EXPORT SpadeCValue ss_cval_{}(const SpadeCValue *args, size_t argc) {{", d.name);
+                let _ = writeln!(self.out, "  (void)args; (void)argc;");
+                let _ = writeln!(self.out, "  spadescript_init();");
+                let _ = writeln!(self.out, "  return ss_to_cval(fn_{}({}));", d.name, cval_args.join(", "));
+                let _ = writeln!(self.out, "}}");
+            }
+        }
+
+        let _ = writeln!(self.out, "SS_EXPORT SpadeCValue spadescript_call(const char *name, const SpadeCValue *args, size_t argc) {{");
+        let _ = writeln!(self.out, "  spadescript_init();");
+        let _ = writeln!(self.out, "  if (!name) return ss_to_cval(ss_null());");
+        for d in &exported_fns {
+            let _ = writeln!(self.out, "  if (strcmp(name, {:?}) == 0) return ss_cval_{}(args, argc);", d.name, d.name);
+        }
+        let _ = writeln!(self.out, "  SpadeCValue nf; memset(&nf, 0, sizeof(nf)); return nf;
+}}");
+
+        let _ = writeln!(self.out, "SS_EXPORT int spadescript_entry(void) {{");
+        let _ = writeln!(self.out, "  spadescript_init();");
         if let Some(ref ename) = self.entry_name { let _ = writeln!(self.out, "  fn_{ename}();"); }
         let _ = writeln!(self.out, "  return 0;\n}}");
+        let _ = writeln!(self.out, "int main(void) {{\n  return spadescript_entry();\n}}");
         Ok(std::mem::take(&mut self.out))
     }
 
@@ -1060,6 +1233,12 @@ impl CCodegen {
                 if action == "start" { format!("({{ ss_timer_start({idc}); ss_null(); }})") }
                 else { format!("({{ ss_timer_clear({idc}); ss_null(); }})") }
             }
+            Expr::Ternary { cond, then_expr, else_expr, .. } => {
+                let cc = self.emit_cond_bool(cond)?;
+                let te = self.emit_expr(then_expr)?;
+                let ee = self.emit_expr(else_expr)?;
+                format!("(({cc}) ? ({te}) : ({ee}))")
+            }
             Expr::Member { object, field, .. } => {
                 let o = self.emit_expr(object)?;
                 if field == "Filter" || field == "filter" || field == "Map" || field == "map" {
@@ -1120,6 +1299,18 @@ impl CCodegen {
                             let a0 = match args.first() { Some(CallArg::Positional(e) | CallArg::Named { value: e, .. }) => self.emit_expr(e)?, None => "ss_null()".into() };
                             return Ok(format!("ss_len({a0})"));
                         }
+                        other if crate::commands::lookup_command(other).is_some() => {
+                            let def = crate::commands::lookup_command(other).unwrap();
+                            if let Some(emit_fn) = def.c_emit {
+                                let mut c_args = Vec::with_capacity(args.len());
+                                for a in args {
+                                    let e = match a { CallArg::Positional(ex) | CallArg::Named { value: ex, .. } => self.emit_expr(ex)? };
+                                    c_args.push(e);
+                                }
+                                return emit_fn(&c_args);
+                            }
+                            return Err(SpadeError::compile(format!("Custom command '{other}' uses FastVM"), Some(expr.span())));
+                        }
                         "sqrt" | "abs" | "floor" | "ceil" => {
                             let a0 = match args.first() { Some(CallArg::Positional(e) | CallArg::Named { value: e, .. }) => self.emit_expr(e)?, None => "ss_int(0)".into() };
                             return Ok(format!("ss_math_{name}({a0})"));
@@ -1163,7 +1354,7 @@ fn collect_decl_counts(stmts: &[Stmt], decl_counts: &mut HashMap<String, usize>,
         match s {
             Stmt::VarDecl { name, forced_type, label, .. } => {
                 *decl_counts.entry(name.clone()).or_insert(0) += 1;
-                if label.is_some() || matches!(forced_type, Some(t) if *t != ValueType::Int) {
+                if label.is_some() || matches!(forced_type, Some(t) if t != &ValueType::Int) {
                     banned.insert(name.clone());
                 }
             }
@@ -1187,8 +1378,8 @@ fn check_int_assignments(stmts: &[Stmt], ints: &HashSet<String>, banned: &mut Ha
         match s {
             Stmt::VarDecl { name, forced_type, init, .. } => {
                 if banned.contains(name) { continue; }
-                let ok_ty = forced_type.is_none() || *forced_type == Some(ValueType::Int);
-                let ok_init = match init { Some(e) => is_int_expr_with(e, ints), None => *forced_type == Some(ValueType::Int) };
+                let ok_ty = forced_type.is_none() || forced_type.as_ref() == Some(&ValueType::Int);
+                let ok_init = match init { Some(e) => is_int_expr_with(e, ints), None => forced_type.as_ref() == Some(&ValueType::Int) };
                 if !(ok_ty && ok_init) && ints.contains(name) {
                     banned.insert(name.clone());
                     *changed = true;
@@ -1218,8 +1409,8 @@ fn add_candidate_ints(stmts: &[Stmt], ints: &mut HashSet<String>, banned: &HashS
         match s {
             Stmt::VarDecl { name, forced_type, init, .. } => {
                 if banned.contains(name) || ints.contains(name) { continue; }
-                let ok_ty = forced_type.is_none() || *forced_type == Some(ValueType::Int);
-                let ok_init = match init { Some(e) => is_int_expr_with(e, ints), None => *forced_type == Some(ValueType::Int) };
+                let ok_ty = forced_type.is_none() || forced_type.as_ref() == Some(&ValueType::Int);
+                let ok_init = match init { Some(e) => is_int_expr_with(e, ints), None => forced_type.as_ref() == Some(&ValueType::Int) };
                 if ok_ty && ok_init {
                     ints.insert(name.clone());
                     *changed = true;
@@ -1296,4 +1487,94 @@ fn c_escape_str(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+
+pub fn build_native_shared_object(src_path: &Path, out_path: &Path) -> Result<(), SpadeError> {
+    let src = fs::read_to_string(src_path)
+        .map_err(|e| SpadeError::compile(format!("Failed to read '{}': {e}", src_path.display()), None))?;
+    let c_code = compile_to_c(&src, src_path.parent())?;
+    let h_code = compile_to_c_header(&src, src_path.parent())?;
+    static NEXT_SO_TMP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = NEXT_SO_TMP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let c_tmp = std::env::temp_dir().join(format!("spadescript_so_{}_{}.c", std::process::id(), seq));
+    fs::write(&c_tmp, &c_code)
+        .map_err(|e| SpadeError::compile(format!("Failed to write temp C file: {e}"), None))?;
+
+    let cc = find_c_compiler();
+    let is_tcc = cc.to_ascii_lowercase().contains("tcc");
+    let mut cmd = Command::new(&cc);
+    cmd.arg("-shared");
+    if !cfg!(windows) {
+        cmd.arg("-fPIC");
+    }
+    if !is_tcc {
+        cmd.args([
+            "-O3",
+            "-march=native",
+            "-fno-math-errno",
+            "-std=c11",
+            "-Wno-unused-function",
+            "-Wno-unused-variable",
+            "-Wno-unused-but-set-variable",
+        ]);
+    }
+    cmd.arg(&c_tmp).arg("-o").arg(out_path);
+    if !cfg!(windows) {
+        cmd.arg("-lm");
+    }
+    let status = cmd
+        .status()
+        .map_err(|e| SpadeError::compile(format!("Failed to invoke C compiler '{cc}': {e}"), None))?;
+
+    let _ = fs::remove_file(&c_tmp);
+    if !status.success() {
+        return Err(SpadeError::compile(format!("C compiler '{cc}' failed with status {status}"), None));
+    }
+    let _ = fs::write(out_path.with_extension("h"), h_code);
+    Ok(())
+}
+
+pub fn build_native_windows_dll(src_path: &Path, out_path: &Path) -> Result<(), SpadeError> {
+    let src = fs::read_to_string(src_path)
+        .map_err(|e| SpadeError::compile(format!("Failed to read '{}': {e}", src_path.display()), None))?;
+    let c_code = compile_to_c(&src, src_path.parent())?;
+    let h_code = compile_to_c_header(&src, src_path.parent())?;
+    static NEXT_DLL_TMP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = NEXT_DLL_TMP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let c_tmp = std::env::temp_dir().join(format!("spadescript_dll_{}_{}.c", std::process::id(), seq));
+    fs::write(&c_tmp, &c_code)
+        .map_err(|e| SpadeError::compile(format!("Failed to write temp C file: {e}"), None))?;
+
+    let mingw = find_mingw_compiler();
+    let mut cmd = Command::new(&mingw);
+    cmd.args([
+        "-shared",
+        "-O3",
+        "-std=c11",
+        "-Wno-unused-function",
+        "-Wno-unused-variable",
+        "-Wno-unused-but-set-variable",
+    ]);
+    cmd.arg(&c_tmp).arg("-o").arg(out_path);
+    let status = cmd
+        .status()
+        .map_err(|e| SpadeError::compile(format!("Failed to invoke MinGW compiler '{mingw}': {e}"), None))?;
+
+    let _ = fs::remove_file(&c_tmp);
+    if !status.success() {
+        return Err(SpadeError::compile(format!("MinGW compiler '{mingw}' failed with status {status}"), None));
+    }
+    let _ = fs::write(out_path.with_extension("h"), h_code);
+    Ok(())
+}
+
+fn find_mingw_compiler() -> String {
+    if let Ok(cc) = std::env::var("CROSS_CC") && !cc.is_empty() { return cc; }
+    for c in ["x86_64-w64-mingw32-gcc", "/usr/bin/x86_64-w64-mingw32-gcc", "gcc"] {
+        if Command::new(c).arg("--version").output().is_ok() {
+            return c.to_string();
+        }
+    }
+    "x86_64-w64-mingw32-gcc".to_string()
 }

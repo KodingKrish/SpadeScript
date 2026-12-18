@@ -1,6 +1,0 @@
---- expected
-deterministic
-bounded
---- actual (rc=0)
-nondeterministic
-bounded

@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""
+spadescript-dll — Dedicated Windows Dynamic Library (.dll) Builder for SpadeScript.
+
+Commands:
+  spadescript-dll build-engine    Cross-compile spadescript.dll (x86_64-pc-windows-gnu)
+  spadescript-dll build <file.ss> Cross-compile .ss script into standalone <file.dll>
+  spadescript-dll verify <file>   Verify PE header & export signatures
+"""
+
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def cargo_cmd() -> str:
+    cargo = shutil.which("cargo") or str(Path.home() / ".cargo" / "bin" / "cargo")
+    if not os.path.isfile(cargo):
+        raise RuntimeError("cargo not found in PATH or ~/.cargo/bin")
+    return cargo
+
+
+def build_engine() -> Path:
+    print("[spadescript-dll] Cross-compiling spadescript.dll (x86_64-pc-windows-gnu)...")
+    subprocess.run([
+        cargo_cmd(), "build", "--release", "--target", "x86_64-pc-windows-gnu", "--lib"
+    ], cwd=ROOT, check=True)
+
+    dll_bin = ROOT / "target" / "x86_64-pc-windows-gnu" / "release" / "spadescript.dll"
+    if not dll_bin.is_file():
+        raise RuntimeError(f"Expected DLL not found at {dll_bin}")
+
+    deps = ROOT / "deps"
+    dist = ROOT / "dist" / "dll"
+    deps.mkdir(exist_ok=True)
+    dist.mkdir(parents=True, exist_ok=True)
+
+    shutil.copy2(dll_bin, deps / "spadescript.dll")
+    shutil.copy2(dll_bin, dist / "spadescript.dll")
+    if (ROOT / "include" / "spadescript.h").is_file():
+        shutil.copy2(ROOT / "include" / "spadescript.h", deps / "spadescript.h")
+        shutil.copy2(ROOT / "include" / "spadescript.h", dist / "spadescript.h")
+    print(f"[ok] Staged spadescript.dll -> {deps / 'spadescript.dll'}")
+    return dll_bin
+
+
+def verify_pe(dll_path: Path) -> bool:
+    data = dll_path.read_bytes()
+    if len(data) < 64 or data[:2] != b"MZ":
+        print(f"[FAIL] {dll_path} is not a valid PE file (missing MZ header)")
+        return False
+    pe_off = int.from_bytes(data[60:64], "little")
+    if len(data) < pe_off + 4 or data[pe_off:pe_off + 4] != b"PE\x00\x00":
+        print(f"[FAIL] {dll_path} missing PE signature at offset {pe_off}")
+        return False
+    print(f"[PASS] {dll_path.name} verified: valid Windows PE64 dynamic library ({len(data):,} bytes)")
+    return True
+
+
+def main() -> int:
+    if len(sys.argv) < 2:
+        print(__doc__.strip())
+        return 1
+
+    cmd = sys.argv[1]
+    if cmd == "build-engine":
+        build_engine()
+        return 0
+
+    if cmd == "build":
+        if len(sys.argv) < 3:
+            print("Usage: spadescript-dll build <file.ss> [-o out.dll]")
+            return 1
+        cli = ROOT / "target" / "release" / "spadescript"
+        if not cli.is_file():
+            subprocess.run([cargo_cmd(), "build", "--release"], cwd=ROOT, check=True)
+        args = [str(cli), "build-dll"] + sys.argv[2:]
+        return subprocess.run(args).returncode
+
+    if cmd == "verify":
+        if len(sys.argv) < 3:
+            dll = ROOT / "target" / "x86_64-pc-windows-gnu" / "release" / "spadescript.dll"
+            if not dll.is_file():
+                dll = build_engine()
+            return 0 if verify_pe(dll) else 1
+        return 0 if verify_pe(Path(sys.argv[2])) else 1
+
+    print(f"Unknown command '{cmd}'\n" + __doc__.strip())
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

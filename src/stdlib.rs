@@ -22,6 +22,7 @@ pub enum BuiltinKind {
     StrUpper, StrLower, StrSplit, StrTrim, StrContains, StrReplace, StrToInt, StrToFloat,
     GodotPrint, GodotGetNode, GodotVector2,
     SpadeScriptLoad,
+    Custom(&'static str),
 }
 
 pub fn core_builtins() -> HashMap<String, BuiltinKind> {

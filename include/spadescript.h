@@ -21,6 +21,8 @@ typedef struct SpadeHostCallbacks {
 SpadeVmHandle *ss_vm_new_from_source(const char *src, const char *base_dir);
 SpadeVmHandle *ss_vm_new_from_bytecode(const uint8_t *bytes, size_t len, const char *base_dir);
 
+#ifndef SPADE_C_VALUE_DEFINED
+#define SPADE_C_VALUE_DEFINED
 typedef enum {
     SPADE_C_NULL = 0, SPADE_C_INT = 1, SPADE_C_FLOAT = 2, SPADE_C_BOOL = 3,
     SPADE_C_STR = 4, SPADE_C_VEC2 = 5, SPADE_C_VEC3 = 6, SPADE_C_PTR = 7
@@ -30,6 +32,7 @@ typedef struct SpadeCValue {
     uint8_t tag;
     union { int64_t i; double f; bool b; const char *s; double vec[3]; uint64_t handle; } val;
 } SpadeCValue;
+#endif
 
 typedef SpadeCValue (*SpadeNativeFn)(void *user_data, const char *name, const SpadeCValue *args, size_t argc);
 

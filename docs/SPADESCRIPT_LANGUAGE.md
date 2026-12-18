@@ -451,3 +451,30 @@ Automatically generated and updated whenever SpadeScript finishes compiling.
 - **Syntax:** `define sumto[n] { ... }`
 - **Easy explanation:** EXPECT: 12502500
 
+
+## Added Functions
+
+### `test_all`
+
+- **Category:** Script Function
+- **Syntax:** `define test_all[] { ... }`
+- **Easy explanation:** Performs test all in the SpadeScript runtime/language.
+
+
+## Added Functions
+
+### `run_aot`
+
+- **Category:** Script Function
+- **Syntax:** `define run_aot[] { ... }`
+- **Easy explanation:** Executes run aot during SpadeScript program evaluation.
+
+
+## Added Functions
+
+### `add`
+
+- **Category:** Script Function
+- **Syntax:** `define add[a, b] { ... }`
+- **Easy explanation:** Performs add in the SpadeScript runtime/language.
+

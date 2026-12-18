@@ -1,5 +1,5 @@
 use spadescript::bytecode::CompiledModule;
-use spadescript::codegen_c::{build_native_executable, compile_to_c};
+use spadescript::codegen_c::{build_native_executable, build_native_shared_object, build_native_windows_dll, compile_to_c};
 use spadescript::span::SpadeError;
 use spadescript::vm::{StdHostIo, Vm};
 use spadescript::{compile_source, tokenize_source};
@@ -202,6 +202,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Ok(())
             })
         }
+        "build-so" => {
+            let out = if args.len() >= 5 && args[3] == "-o" {
+                PathBuf::from(&args[4])
+            } else {
+                input_path.with_extension("so")
+            };
+            eprintln!("{green}   Compiling{reset} {} (shared object .so)", input_path.display());
+            build_native_shared_object(&input_path, &out).map(|_| {
+                eprintln!("{green}    Finished{reset} release library -> {cyan}{}{reset}", out.display());
+            })
+        }
+        "build-dll" => {
+            let out = if args.len() >= 5 && args[3] == "-o" {
+                PathBuf::from(&args[4])
+            } else {
+                input_path.with_extension("dll")
+            };
+            eprintln!("{green}   Compiling{reset} {} (Windows DLL)", input_path.display());
+            build_native_windows_dll(&input_path, &out).map(|_| {
+                eprintln!("{green}    Finished{reset} release library -> {cyan}{}{reset}", out.display());
+            })
+        }
         "build" => {
             let out = if args.len() >= 5 && args[3] == "-o" {
                 PathBuf::from(&args[4])
@@ -210,24 +232,51 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 input_path.with_extension("")
             };
-            eprintln!("{green}   Compiling{reset} {} (native AOT)", input_path.display());
-            build_native_executable(&input_path, &out).map(|_| {
-                eprintln!("{green}    Finished{reset} release executable -> {cyan}{}{reset}", out.display());
-                let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-                if let Ok(doc_path) = lang_docs::sync_language_docs_on_compile(root, Some(&input_path)) {
-                    eprintln!("{green}    Updated{reset} language docs -> {cyan}{}{reset}", doc_path.display());
-                }
-            })
+            let ext = out.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if ext == "so" {
+                eprintln!("{green}   Compiling{reset} {} (shared object .so)", input_path.display());
+                build_native_shared_object(&input_path, &out).map(|_| {
+                    eprintln!("{green}    Finished{reset} release library -> {cyan}{}{reset}", out.display());
+                })
+            } else if ext == "dll" {
+                eprintln!("{green}   Compiling{reset} {} (Windows DLL)", input_path.display());
+                build_native_windows_dll(&input_path, &out).map(|_| {
+                    eprintln!("{green}    Finished{reset} release library -> {cyan}{}{reset}", out.display());
+                })
+            } else {
+                eprintln!("{green}   Compiling{reset} {} (native AOT)", input_path.display());
+                build_native_executable(&input_path, &out).map(|_| {
+                    eprintln!("{green}    Finished{reset} release executable -> {cyan}{}{reset}", out.display());
+                    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+                    if let Ok(doc_path) = lang_docs::sync_language_docs_on_compile(root, Some(&input_path)) {
+                        eprintln!("{green}    Updated{reset} language docs -> {cyan}{}{reset}", doc_path.display());
+                    }
+                })
+            }
         }
         "disasm" => load_module(&input_path).map(|m| print!("{}", m.disassemble())),
         "run" => {
-            if !force_vm && let Some(code) = try_auto_native_run(&input_path) {
-                process::exit(code);
+            if let Some(ext) = input_path.extension().and_then(|e| e.to_str()) {
+                if ext == "so" || ext == "dylib" {
+                    run_native_shared_library(&input_path)
+                } else {
+                    if !force_vm && let Some(code) = try_auto_native_run(&input_path) {
+                        process::exit(code);
+                    }
+                    load_module(&input_path).and_then(|m| {
+                        let mut host = StdHostIo;
+                        Vm::new(m, &mut host, input_path.parent().map(|p| p.to_path_buf())).run()
+                    })
+                }
+            } else {
+                if !force_vm && let Some(code) = try_auto_native_run(&input_path) {
+                    process::exit(code);
+                }
+                load_module(&input_path).and_then(|m| {
+                    let mut host = StdHostIo;
+                    Vm::new(m, &mut host, input_path.parent().map(|p| p.to_path_buf())).run()
+                })
             }
-            load_module(&input_path).and_then(|m| {
-                let mut host = StdHostIo;
-                Vm::new(m, &mut host, input_path.parent().map(|p| p.to_path_buf())).run()
-            })
         }
         _ => {
             print_usage();
@@ -254,4 +303,50 @@ fn load_module(path: &Path) -> Result<CompiledModule, SpadeError> {
         })?;
         compile_source(&src)
     }
+}
+
+#[cfg(unix)]
+fn run_native_shared_library(path: &Path) -> Result<(), SpadeError> {
+    use std::ffi::CString;
+    let cpath = CString::new(path.to_string_lossy().as_bytes())
+        .map_err(|e| SpadeError::runtime(format!("Invalid path string: {e}")))?;
+
+    unsafe extern "C" {
+        fn dlopen(filename: *const std::os::raw::c_char, flag: std::os::raw::c_int) -> *mut std::ffi::c_void;
+        fn dlsym(handle: *mut std::ffi::c_void, symbol: *const std::os::raw::c_char) -> *mut std::ffi::c_void;
+        fn dlclose(handle: *mut std::ffi::c_void) -> std::os::raw::c_int;
+        fn dlerror() -> *const std::os::raw::c_char;
+    }
+
+    const RTLD_NOW: std::os::raw::c_int = 2;
+    unsafe {
+        let handle = dlopen(cpath.as_ptr(), RTLD_NOW);
+        if handle.is_null() {
+            let err_ptr = dlerror();
+            let msg = if !err_ptr.is_null() {
+                std::ffi::CStr::from_ptr(err_ptr).to_string_lossy().into_owned()
+            } else {
+                "Unknown dlopen error".to_string()
+            };
+            return Err(SpadeError::runtime(format!("Failed to load shared library '{}': {msg}", path.display())));
+        }
+        let sym_name = CString::new("spadescript_entry").unwrap();
+        let sym = dlsym(handle, sym_name.as_ptr());
+        if sym.is_null() {
+            dlclose(handle);
+            return Err(SpadeError::runtime(format!("Could not find 'spadescript_entry' in '{}'", path.display())));
+        }
+        let entry: extern "C" fn() -> std::os::raw::c_int = std::mem::transmute(sym);
+        let code = entry();
+        dlclose(handle);
+        if code != 0 {
+            process::exit(code);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn run_native_shared_library(path: &Path) -> Result<(), SpadeError> {
+    Err(SpadeError::runtime(format!("Running shared library directly is supported on Unix ({})", path.display())))
 }

@@ -372,12 +372,33 @@ impl Value {
             Value::Task(_) => "task", Value::Range(_, _) => "range", Value::NativeCallable(_) => "native_fn", Value::NativeNamespace(_) => "native_ns",
         }
     }
-    pub fn matches_type(&self, ty: ValueType) -> bool {
-        matches!((self, ty),
+    pub fn matches_type(&self, ty: &ValueType) -> bool {
+        match (self, ty) {
             (Value::Str(_), ValueType::Str) | (Value::Int(_), ValueType::Int) |
             (Value::List(_), ValueType::List) | (Value::Dic(_), ValueType::Dic) |
             (Value::Raw(_), ValueType::Raw) | (Value::Float(_), ValueType::Float) |
-            (Value::Null, ValueType::Null) | (Value::Bool(_), ValueType::Bool))
+            (Value::Null, ValueType::Null) | (Value::Bool(_), ValueType::Bool) => true,
+            (Value::Null, ValueType::Custom(_)) => true,
+            (val, ValueType::Custom(custom_name)) => {
+                if custom_name == "Vector2" {
+                    matches!(val, Value::List(l) if l.borrow().len() == 2)
+                } else if custom_name == "Vector3" {
+                    matches!(val, Value::List(l) if l.borrow().len() == 3)
+                } else if custom_name == "Callable" {
+                    matches!(val, Value::Function(_) | Value::Builtin(_) | Value::BoundMethod(_) | Value::NativeCallable(_))
+                } else if let Value::Namespace(ns) = val {
+                    let b = ns.borrow();
+                    if let Some(Value::Str(t)) = b.members.get("__type").or_else(|| b.members.get("__class")) {
+                        t.as_str() == custom_name.as_str()
+                    } else {
+                        true
+                    }
+                } else {
+                    true
+                }
+            }
+            _ => false,
+        }
     }
     #[inline]
     pub fn is_truthy(&self) -> bool {
@@ -789,11 +810,11 @@ impl<'a, H: HostIo> Vm<'a, H> {
                         OpCode::DeclareLocal { slot, locked, forced_type } => {
                             if *slot >= llen { return Err(SpadeError::runtime("Local slot OOB")); }
                             let value = self.pop_val()?;
-                            if let Some(ft) = forced_type && !value.matches_type(*ft) {
+                            if let Some(ft) = forced_type && !value.matches_type(ft) {
                                 return Err(SpadeError::runtime(format!("Type mismatch: expected {ft:?}, got {}", value.type_name())));
                             }
                             let s = &mut self.local_stack[lbase + *slot];
-                            s.value = value; s.locked = *locked; s.forced_type = *forced_type;
+                            s.value = value; s.locked = *locked; s.forced_type = forced_type.clone();
                         }
                         OpCode::StoreLocal(slot) => {
                             if *slot >= llen { return Err(SpadeError::runtime("Local slot OOB")); }
@@ -1023,7 +1044,7 @@ impl<'a, H: HostIo> Vm<'a, H> {
                         }
                         OpCode::Return(ret_type) => {
                             self.frames[frame_idx].ip = ip;
-                            self.exec_return(*ret_type)?;
+                            self.exec_return(ret_type.as_ref())?;
                             return Ok(());
                         }
                         OpCode::Halt => {
@@ -1121,7 +1142,7 @@ impl<'a, H: HostIo> Vm<'a, H> {
     }
 
     #[inline(never)]
-    fn exec_return(&mut self, ret_type: Option<ValueType>) -> Result<(), SpadeError> {
+    fn exec_return(&mut self, ret_type: Option<&ValueType>) -> Result<(), SpadeError> {
         let mut val = self.pop_val()?;
         if let Some(rt) = ret_type && !val.matches_type(rt) { val = cast_value(val, rt)?; }
         let mut finished = self.frames.pop().unwrap();
@@ -1174,13 +1195,13 @@ impl<'a, H: HostIo> Vm<'a, H> {
             OpCode::LoadVar(name) => { let val = self.resolve_var(name)?; self.stack.push(val); }
             OpCode::DeclareVar { name, visibility, locked, forced_type } => {
                 let value = self.pop_val()?;
-                if let Some(ft) = forced_type && !value.matches_type(*ft) {
+                if let Some(ft) = forced_type && !value.matches_type(ft) {
                     return Err(SpadeError::runtime(format!("Type mismatch for '{name}': expected {ft:?}, got {}", value.type_name())));
                 }
                 if *visibility == Visibility::Global && let Ok(mut st) = self.api_state.lock() {
                     st.vars.insert(name.clone(), value.to_spade_string());
                 }
-                self.declare_var_slot(name.clone(), VarSlot { value, locked: *locked, visibility: *visibility, forced_type: *forced_type });
+                self.declare_var_slot(name.clone(), VarSlot { value, locked: *locked, visibility: *visibility, forced_type: forced_type.clone() });
             }
             OpCode::StoreVar(name) => {
                 let val = self.pop_val()?;
@@ -1252,7 +1273,7 @@ impl<'a, H: HostIo> Vm<'a, H> {
                 Value::Float(f) => self.stack.push(Value::Float(-f)),
                 o => return Err(SpadeError::runtime(format!("Cannot negate {}", o.type_name()))),
             },
-            OpCode::Cast(target) => { let val = self.pop_val()?; self.stack.push(cast_value(val, *target)?); }
+            OpCode::Cast(target) => { let val = self.pop_val()?; self.stack.push(cast_value(val, target)?); }
             OpCode::FileOp(keys) => {
                 if self.stack.len() < keys.len() { return Err(SpadeError::runtime("VM stack underflow in FileOp")); }
                 let start = self.stack.len() - keys.len();
@@ -1610,6 +1631,13 @@ impl<'a, H: HostIo> Vm<'a, H> {
             )))));
         }
         if let Some(b) = self.builtins.get(name) { return Ok(Value::Builtin(b.clone())); }
+        if let Some(c) = crate::commands::lookup_command(name) { return Ok(Value::Builtin(BuiltinKind::Custom(c.name))); }
+        let ns_members = crate::commands::namespace_members(name);
+        if !ns_members.is_empty() {
+            let mut map = HashMap::new();
+            for (m, full) in ns_members { map.insert(m.to_string(), Value::Builtin(BuiltinKind::Custom(full))); }
+            return Ok(Value::Namespace(Rc::new(RefCell::new(NamespaceData::plain(map, None)))));
+        }
         if self.host.get().has_native() {
             if name.starts_with("__native_") { return Ok(Value::NativeCallable(Rc::new(name.to_string()))); }
             if name == "GD" || name == "Godot" { return Ok(Value::NativeNamespace(Rc::new(name.to_string()))); }
@@ -1656,7 +1684,22 @@ impl<'a, H: HostIo> Vm<'a, H> {
 
     fn get_field(&self, obj: Value, field: &str) -> Result<Value, SpadeError> {
         match obj {
-            Value::Namespace(ns) => ns.borrow().members.get(field).cloned().ok_or_else(|| SpadeError::runtime(format!("Namespace has no member '{field}'"))),
+            Value::Namespace(ns) => {
+                let b = ns.borrow();
+                if let Some(v) = b.members.get(field) {
+                    return Ok(v.clone());
+                }
+                if let Some(Value::Int(lib_id)) = b.members.get("__plugin_lib_id") {
+                    return Ok(Value::BoundMethod(Rc::new((
+                        Value::List(Rc::new(RefCell::new(ListData::Mixed(vec![
+                            Value::Int(*lib_id),
+                            Value::Str(Rc::new(field.to_string())),
+                        ])))),
+                        MethodTarget::Builtin(BuiltinKind::Custom("plugin.call_direct")),
+                    ))));
+                }
+                Err(SpadeError::runtime(format!("Namespace has no member '{field}'")))
+            }
             Value::Object(ref inst) => {
                 let b = inst.borrow();
                 if let Some(v) = b.fields.get(field) { return Ok(v.clone()); }
@@ -1707,7 +1750,16 @@ impl<'a, H: HostIo> Vm<'a, H> {
                     "insert" => BuiltinKind::List1BasedInsert,
                     "Filter" | "filter" => BuiltinKind::ListFilter,
                     "Map" | "map" => BuiltinKind::ListMap,
-                    _ => return Err(SpadeError::runtime(format!("List has no method '{field}'"))),
+                    _ => {
+                    let custom_cmd = format!("list.{field}");
+                    if let Some(c) = crate::commands::lookup_command(&custom_cmd) {
+                        return Ok(Value::BoundMethod(Rc::new((
+                            obj,
+                            MethodTarget::Builtin(BuiltinKind::Custom(c.name)),
+                        ))));
+                    }
+                    return Err(SpadeError::runtime(format!("List has no method '{field}'")));
+                }
                 };
                 Ok(Value::BoundMethod(Rc::new((obj, MethodTarget::Builtin(kind)))))
             }
@@ -1733,7 +1785,19 @@ impl<'a, H: HostIo> Vm<'a, H> {
                 "ContainsKey" | "contains_key" | "Has" => Ok(Value::BoundMethod(Rc::new((obj.clone(), MethodTarget::Builtin(BuiltinKind::DicHas))))),
                 "Count" | "count" => Ok(Value::Int(d.borrow().len() as i64)),
                 "has" => Ok(Value::BoundMethod(Rc::new((obj.clone(), MethodTarget::Builtin(BuiltinKind::DicHas))))),
-                _ => d.borrow().iter().find(|(k, _)| k == field).map(|(_, v)| v.clone()).ok_or_else(|| SpadeError::runtime(format!("Dic has no key '{field}'"))),
+                _ => {
+                if let Some((_, v)) = d.borrow().iter().find(|(k, _)| k == field) {
+                    return Ok(v.clone());
+                }
+                let custom_cmd = format!("dic.{field}");
+                if let Some(c) = crate::commands::lookup_command(&custom_cmd) {
+                    return Ok(Value::BoundMethod(Rc::new((
+                        obj,
+                        MethodTarget::Builtin(BuiltinKind::Custom(c.name)),
+                    ))));
+                }
+                Err(SpadeError::runtime(format!("Dic has no key '{field}'")))
+            }
             },
             Value::Str(ref s) => match field {
                 "Count" | "count" => Ok(Value::Int(s.chars().count() as i64)),
@@ -1746,8 +1810,37 @@ impl<'a, H: HostIo> Vm<'a, H> {
                 "ToFloat" | "to_float" => Ok(Value::BoundMethod(Rc::new((obj.clone(), MethodTarget::Builtin(BuiltinKind::StrToFloat))))),
                 "Upper" | "upper" => Ok(Value::BoundMethod(Rc::new((obj.clone(), MethodTarget::Builtin(BuiltinKind::StrUpper))))),
                 "Lower" | "lower" => Ok(Value::BoundMethod(Rc::new((obj.clone(), MethodTarget::Builtin(BuiltinKind::StrLower))))),
-                _ => Err(SpadeError::runtime(format!("Str has no method '{field}'"))),
+                _ => {
+                let custom_cmd = format!("str.{field}");
+                if let Some(c) = crate::commands::lookup_command(&custom_cmd) {
+                    return Ok(Value::BoundMethod(Rc::new((
+                        obj,
+                        MethodTarget::Builtin(BuiltinKind::Custom(c.name)),
+                    ))));
+                }
+                Err(SpadeError::runtime(format!("Str has no method '{field}'")))
+            }
             },
+                        Value::Int(_) => {
+                let custom_cmd = format!("int.{field}");
+                if let Some(c) = crate::commands::lookup_command(&custom_cmd) {
+                    return Ok(Value::BoundMethod(Rc::new((
+                        obj,
+                        MethodTarget::Builtin(BuiltinKind::Custom(c.name)),
+                    ))));
+                }
+                Err(SpadeError::runtime(format!("Int has no method '{field}'")))
+            }
+            Value::Float(_) => {
+                let custom_cmd = format!("float.{field}");
+                if let Some(c) = crate::commands::lookup_command(&custom_cmd) {
+                    return Ok(Value::BoundMethod(Rc::new((
+                        obj,
+                        MethodTarget::Builtin(BuiltinKind::Custom(c.name)),
+                    ))));
+                }
+                Err(SpadeError::runtime(format!("Float has no method '{field}'")))
+            }
             other => Err(SpadeError::runtime(format!("Cannot access member '{field}' on {}", other.type_name()))),
         }
     }
@@ -1976,10 +2069,10 @@ impl<'a, H: HostIo> Vm<'a, H> {
         };
         let send_args = args.iter().map(Value::to_send).collect::<Result<Vec<_>, _>>()?;
         let pub_snap: Vec<(String, SendValue, bool, Option<ValueType>)> = self.public_vars.iter()
-            .filter_map(|(k, s)| s.value.to_send().ok().map(|sv| (k.clone(), sv, s.locked, s.forced_type)))
+            .filter_map(|(k, s)| s.value.to_send().ok().map(|sv| (k.clone(), sv, s.locked, s.forced_type.clone())))
             .collect();
         let glob_snap: Vec<(String, SendValue, bool, Option<ValueType>)> = self.global_vars.iter()
-            .filter_map(|(k, s)| s.value.to_send().ok().map(|sv| (k.clone(), sv, s.locked, s.forced_type)))
+            .filter_map(|(k, s)| s.value.to_send().ok().map(|sv| (k.clone(), sv, s.locked, s.forced_type.clone())))
             .collect();
         let shared_mod = Arc::clone(&self.module);
         let base_dir = self.base_dir.clone();
@@ -2132,6 +2225,7 @@ impl<'a, H: HostIo> Vm<'a, H> {
 
     fn invoke_builtin(&mut self, kind: BuiltinKind, receiver: Option<Value>, args: Vec<Value>, named: Vec<(String, Value)>) -> Result<Value, SpadeError> {
         match kind {
+            BuiltinKind::Custom(cmd_name) => crate::commands::dispatch_command(cmd_name, receiver, args, named),
             BuiltinKind::Write => {
                 let text = args.iter().map(|v| v.to_spade_string()).collect::<Vec<_>>().join(" ");
                 self.record_output(&text);
@@ -2713,7 +2807,8 @@ impl<'a, H: HostIo> Vm<'a, H> {
             next_imports.insert(canon);
 
             let src = fs::read_to_string(&path).map_err(|e| SpadeError::runtime(format!("Failed to read module '{module_name}': {e}")))?;
-            let program = Parser::new(Lexer::new(&src).tokenize()?).parse_program()?;
+            let mut program = Parser::new(Lexer::new(&src).tokenize()?).parse_program()?;
+        crate::desugar::desugar_program(&mut program)?;
             let imported_mod = Compiler::new().compile(&program)?;
             let mut sub_vm = Vm::from_shared(Arc::new(imported_mod), HostRef::Borrowed(self.host.get_mut()), path.parent().map(|p| p.to_path_buf()), next_imports);
             sub_vm.run()?;
@@ -2917,8 +3012,8 @@ fn rebase_value(val: &mut Value, fn_off: usize, cls_off: usize, set_off: usize, 
 
 fn assign_slot(name: &str, slot: &mut VarSlot, value: Value) -> Result<(), SpadeError> {
     if slot.locked { return Err(SpadeError::runtime(format!("Cannot modify locked variable '{name}'"))); }
-    if let Some(ft) = slot.forced_type && !value.matches_type(ft) {
-        return Err(SpadeError::runtime(format!("Type mismatch assigning '{name}': expected {ft:?}, got {}", value.type_name())));
+    if let Some(ft) = &slot.forced_type && !value.matches_type(ft) {
+        return Err(SpadeError::runtime(format!("Type mismatch assigning '{name}': expected {}, got {}", ft.name(), value.type_name())));
     }
     slot.value = value; Ok(())
 }
@@ -2930,7 +3025,7 @@ fn as_float(val: &Value) -> Result<f64, SpadeError> {
     match val { Value::Float(f) => Ok(*f), Value::Int(i) => Ok(*i as f64), o => Err(SpadeError::runtime(format!("Expected float/int, got {}", o.type_name()))) }
 }
 
-fn cast_value(val: Value, target: ValueType) -> Result<Value, SpadeError> {
+fn cast_value(val: Value, target: &ValueType) -> Result<Value, SpadeError> {
     Ok(match target {
         ValueType::Str => Value::Str(Rc::new(val.to_spade_string())),
         ValueType::Int => match val {
@@ -2952,5 +3047,6 @@ fn cast_value(val: Value, target: ValueType) -> Result<Value, SpadeError> {
             o => Value::List(Rc::new(RefCell::new(ListData::from_values(vec![o])))),
         },
         ValueType::Dic => match val { Value::Dic(d) => Value::Dic(d), o => return Err(SpadeError::runtime(format!("Cannot cast {} to dic", o.type_name()))) },
+        ValueType::Custom(_) => if val.matches_type(target) { val } else { return Err(SpadeError::runtime(format!("Cannot cast {} to {}", val.type_name(), target.name()))); },
     })
 }

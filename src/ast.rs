@@ -3,8 +3,11 @@ use crate::span::Span;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Visibility { Default, Private, Public, Global }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ValueType { Str, Int, List, Dic, Raw, Float, Null, Bool }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ValueType {
+    Str, Int, List, Dic, Raw, Float, Null, Bool,
+    Custom(String),
+}
 
 impl ValueType {
     pub fn from_name(name: &str) -> Option<Self> {
@@ -13,7 +16,14 @@ impl ValueType {
             "list" => Some(Self::List), "dic" => Some(Self::Dic),
             "raw" => Some(Self::Raw), "float" => Some(Self::Float),
             "null" => Some(Self::Null), "bool" => Some(Self::Bool),
-            _ => None,
+            other => Some(Self::Custom(other.to_string())),
+        }
+    }
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Str => "str", Self::Int => "int", Self::List => "list",
+            Self::Dic => "dic", Self::Raw => "raw", Self::Float => "float",
+            Self::Null => "null", Self::Bool => "bool", Self::Custom(s) => s.as_str(),
         }
     }
 }

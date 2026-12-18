@@ -1,9 +1,13 @@
 pub mod ast;
 pub mod bytecode;
 pub mod codegen_c;
+pub mod commands;
 pub mod compiler;
+pub mod desugar;
+pub mod dom;
 pub mod ffi;
 pub mod lexer;
+pub mod native_plugin;
 pub mod parser;
 pub mod span;
 pub mod stdlib;
@@ -21,7 +25,9 @@ use std::path::PathBuf;
 
 pub fn tokenize_source(src: &str) -> Result<Vec<Token>, SpadeError> { Lexer::new(src).tokenize() }
 pub fn compile_source(src: &str) -> Result<CompiledModule, SpadeError> {
-    Compiler::new().compile(&Parser::new(tokenize_source(src)?).parse_program()?)
+    let mut program = Parser::new(tokenize_source(src)?).parse_program()?;
+    crate::desugar::desugar_program(&mut program)?;
+    Compiler::new().compile(&program)
 }
 pub fn run_source(src: &str, base_dir: Option<PathBuf>) -> Result<(), SpadeError> {
     let mut host = StdHostIo; Vm::new(compile_source(src)?, &mut host, base_dir).run()
@@ -124,7 +130,7 @@ pub fn extract_attributes_json(program: &crate::ast::Program) -> String {
                     else if a.name == "ExportSubgroup" { cur_subgroup = attr_first_str(a); }
                 }
                 let aj: Vec<String> = attributes.iter().map(attr_to_json).collect();
-                let ty = forced_type.map(|t| format!("{t:?}").to_lowercase()).unwrap_or_else(|| "auto".into());
+                let ty = forced_type.as_ref().map(|t| t.name().to_string()).unwrap_or_else(|| "auto".into());
                 let vis = format!("{visibility:?}").to_lowercase();
                 let def = init.as_ref().map(expr_meta_json).unwrap_or_else(|| "null".into());
                 let grp = cur_group.as_ref().map(|g| format!(",\"group\":{}", json_escape(g))).unwrap_or_default();

@@ -373,11 +373,20 @@ impl Parser {
                     };
                     Ok(Stmt::Assign { target, value, span })
                 } else if self.peek().kind == TokenKind::LBrace {
-                    if let Expr::BracketCall { callee, args, span: cspan } = lhs {
-                        let block = self.parse_block()?;
-                        Ok(Stmt::BracketBlockCall { callee: *callee, args, block, span: cspan })
-                    } else {
-                        Err(SpadeError::parse("Unexpected '{' after expression", self.peek().span))
+                    let block = self.parse_block()?;
+                    match lhs {
+                        Expr::BracketCall { callee, args, span: cspan } => {
+                            Ok(Stmt::BracketBlockCall { callee: *callee, args, block, span: cspan })
+                        }
+                        Expr::Ident(name, ispan) => {
+                            Ok(Stmt::BracketBlockCall {
+                                callee: Expr::Ident(name, ispan),
+                                args: Vec::new(),
+                                block,
+                                span: ispan,
+                            })
+                        }
+                        _ => Err(SpadeError::parse("Unexpected '{' after expression", self.peek().span)),
                     }
                 } else {
                     Ok(Stmt::ExprStmt { expr: lhs, span })
@@ -411,9 +420,9 @@ impl Parser {
         }
         let init = if self.peek().kind == TokenKind::Eq {
             self.advance();
-            if self.peek().kind == TokenKind::LBracket { Some(self.parse_bracket_initializer(forced_type)?) } else { Some(self.parse_expr()?) }
+            if self.peek().kind == TokenKind::LBracket { Some(self.parse_bracket_initializer(forced_type.clone())?) } else { Some(self.parse_expr()?) }
         } else {
-            forced_type.map(|t| Expr::TypeDefault(t, span))
+            forced_type.as_ref().map(|t| Expr::TypeDefault(t.clone(), span))
         };
         let (label, scope_vis) = self.parse_optional_label_with_scope()?;
         Ok(Stmt::VarDecl { visibility: scope_vis.unwrap_or(visibility), locked, name, forced_type, init, label, span , attributes: Vec::new()})
@@ -1247,6 +1256,8 @@ impl Parser {
                 self.advance();
                 let mut items = Vec::new();
                 while !self.is_eof() && self.peek().kind != TokenKind::RBracket {
+                    self.skip_semis();
+                    if self.peek().kind == TokenKind::RBracket { break; }
                     if self.peek().kind == TokenKind::DotDotDot {
                         let sp = self.advance().span;
                         let inner = self.parse_expr()?;
@@ -1263,9 +1274,12 @@ impl Parser {
                 self.advance();
                 let mut entries = Vec::new();
                 while !self.is_eof() && self.peek().kind != TokenKind::RBrace {
+                    self.skip_semis();
+                    if self.peek().kind == TokenKind::RBrace { break; }
                     let key = self.parse_expr()?;
                     self.expect(TokenKind::Colon)?;
                     entries.push((key, self.parse_expr()?));
+                    self.skip_semis();
                     if self.peek().kind == TokenKind::Comma { self.advance(); } else { break; }
                 }
                 self.expect(TokenKind::RBrace)?;

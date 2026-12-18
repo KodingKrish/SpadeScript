@@ -487,3 +487,308 @@ fn test_native_c_abi_dispatch_and_runtime_span() {
     assert_eq!(spadescript::ffi::ss_vm_get_global_i64(vm, rname.as_ptr(), -1), 42);
     spadescript::ffi::ss_vm_free(vm);
 }
+#[test]
+fn test_command_registry_and_desugar_plugins() {
+    let src = r#"
+        // 1. Block commands (desugared in src/desugar.rs)
+        var x = [5];
+        unless[x = 10] {
+            write["unless_ok"];
+        };
+        until[x = 8] {
+            x += 1;
+        };
+        write[x];
+
+        var tries = [0];
+        retry[3] {
+            tries += 1;
+            if[tries < 2] { error["transient"]; };
+            write["retry_ok"];
+        };
+
+        // 2. Statement + expression commands (desugared in src/desugar.rs)
+        var a = [10];
+        var b = [99];
+        swap[a, b];
+        write[a];
+        write[b];
+        write[clamp[150, 0, 100]];
+        write[lerp[10.0, 20.0, 0.25]];
+        write[min[7, 3]];
+        write[max[7, 3]];
+        write[between[5, 1, 10]];
+
+        // 3. Runtime custom commands (registered in src/commands.rs)
+        write[sign[-42]];
+        write[join_str[["a", "b", "c"], "-"]];
+        var cmds = [list_commands[]];
+        write["now_ms" in cmds];
+        write[now_ms[] > 0];
+    "#;
+    let host = run_source_captured(src, vec![], None).expect("command system test failed");
+    assert_eq!(
+        host.output,
+        vec![
+            "unless_ok", "8", "retry_ok",
+            "99", "10", "100", "12.5", "3", "7", "True",
+            "-1", "a-b-c", "True", "True"
+        ]
+    );
+
+    // 4. Native AOT parity for desugared + c_emit commands
+    let tmp = std::env::temp_dir().join(format!("ss_cmd_aot_{}", std::process::id()));
+    let _ = fs::create_dir_all(&tmp);
+    let ss_path = tmp.join("cmds.ss");
+    let bin_path = tmp.join(if cfg!(windows) { "cmds.exe" } else { "cmds" });
+    let aot_src = r#"
+        var p = [1];
+        var q = [2];
+        swap[p, q];
+        unless[p = 1] { write[p]; };
+        write[clamp[-5, 0, 10]];
+        write[lerp[0.0, 100.0, 0.5]];
+        write[sign[-9]];
+    "#;
+    fs::write(&ss_path, aot_src).unwrap();
+    spadescript::codegen_c::build_native_executable(&ss_path, &bin_path).expect("AOT command build failed");
+    let out = std::process::Command::new(&bin_path).output().unwrap();
+    assert!(out.status.success());
+    let lines: Vec<&str> = std::str::from_utf8(&out.stdout).unwrap().lines().collect();
+    assert_eq!(lines, vec!["2", "0", "50", "-1"]);
+    let _ = fs::remove_dir_all(&tmp);
+}
+#[test]
+fn test_so_and_dll_compilation() {
+    let tmp = std::env::temp_dir().join(format!("ss_so_dll_test_{}", std::process::id()));
+    let _ = fs::create_dir_all(&tmp);
+    let ss_path = tmp.join("lib_test.ss");
+    let so_path = tmp.join("lib_test.so");
+    let dll_path = tmp.join("lib_test.dll");
+
+    let src = r#"
+        define add_pair[a, b] { return[a + b]; };
+        program initalize[] {
+            write[add_pair[19, 23]];
+        };
+    "#;
+    fs::write(&ss_path, src).unwrap();
+
+    // 1. Build Linux shared object .so and verify via direct dlopen
+    spadescript::codegen_c::build_native_shared_object(&ss_path, &so_path).expect("build-so failed");
+    assert!(so_path.is_file(), "Shared object .so was not generated");
+
+    #[cfg(unix)]
+    unsafe {
+        unsafe extern "C" {
+            fn dlopen(filename: *const std::os::raw::c_char, flag: std::os::raw::c_int) -> *mut std::ffi::c_void;
+            fn dlsym(handle: *mut std::ffi::c_void, symbol: *const std::os::raw::c_char) -> *mut std::ffi::c_void;
+            fn dlclose(handle: *mut std::ffi::c_void) -> std::os::raw::c_int;
+        }
+        let cpath = std::ffi::CString::new(so_path.to_str().unwrap()).unwrap();
+        let h = dlopen(cpath.as_ptr(), 2);
+        assert!(!h.is_null(), "dlopen failed on generated .so");
+        let sym = dlsym(h, std::ffi::CString::new("spadescript_entry").unwrap().as_ptr());
+        assert!(!sym.is_null(), "spadescript_entry symbol not found in .so");
+        let entry: extern "C" fn() -> std::os::raw::c_int = std::mem::transmute(sym);
+        assert_eq!(entry(), 0);
+        dlclose(h);
+    }
+
+    // 2. Cross-compile Windows DLL
+    spadescript::codegen_c::build_native_windows_dll(&ss_path, &dll_path).expect("build-dll failed");
+    assert!(dll_path.is_file(), "Windows DLL was not generated");
+    let dll_bytes = fs::read(&dll_path).unwrap();
+    assert!(dll_bytes.starts_with(b"MZ"), "Windows DLL missing MZ header");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+#[test]
+fn test_cross_dll_so_interop_and_plugin_loader() {
+    let tmp = std::env::temp_dir().join(format!("ss_interop_{}", std::process::id()));
+    let _ = fs::create_dir_all(&tmp);
+
+    // 1. Build a SpadeScript shared library with public + [Export] functions
+    let ss_lib = tmp.join("mathlib.ss");
+    let so_lib = tmp.join("libmathlib.so");
+    let hdr_lib = tmp.join("libmathlib.h");
+    let dll_lib = tmp.join("mathlib.dll");
+    let lib_src = r#"
+        public var factor = [10];
+
+        public define add_scaled[a, b] {
+            return[(a + b) * factor];
+        };
+
+        [Export]
+        define greet_tag[name] {
+            return[f"hi_f(name)"];
+        };
+
+        program initalize[] {
+            write["mathlib_init_ok"];
+        };
+    "#;
+    fs::write(&ss_lib, lib_src).unwrap();
+
+    spadescript::codegen_c::build_native_shared_object(&ss_lib, &so_lib).expect("build-so failed");
+    assert!(so_lib.is_file());
+    assert!(hdr_lib.is_file(), "Companion .h header should be auto-generated");
+    let hdr_txt = fs::read_to_string(&hdr_lib).unwrap();
+    assert!(hdr_txt.contains("ss_cval_add_scaled"));
+    assert!(hdr_txt.contains("ss_cval_greet_tag"));
+    assert!(hdr_txt.contains("spadescript_call"));
+
+    // Windows DLL + companion .h check
+    spadescript::codegen_c::build_native_windows_dll(&ss_lib, &dll_lib).expect("build-dll failed");
+    assert!(dll_lib.is_file());
+    assert!(tmp.join("mathlib.h").is_file());
+
+    // 2. External C library #includes libmathlib.h and calls into libmathlib.so
+    #[cfg(unix)]
+    {
+        let ext_c = tmp.join("external_consumer.c");
+        let ext_so = tmp.join("libext_consumer.so");
+        fs::write(&ext_c, r#"
+            #include "libmathlib.h"
+            #include <stdint.h>
+            extern int64_t use_spade_lib(int64_t x, int64_t y) {
+                SpadeCValue args[2] = { spade_c_int(x), spade_c_int(y) };
+                SpadeCValue r1 = ss_cval_add_scaled(args, 2);
+                SpadeCValue r2 = spadescript_call("add_scaled", args, 2);
+                return r1.val.i + r2.val.i;
+            }
+            extern int64_t c_mul_add(int64_t a, int64_t b, int64_t c) {
+                return a * b + c;
+            }
+            extern double c_half(double v) {
+                return v * 0.5;
+            }
+        "#).unwrap();
+
+        let status = std::process::Command::new("gcc")
+            .args([
+                "-shared", "-fPIC", "-O2",
+                &format!("-I{}", tmp.display()),
+                ext_c.to_str().unwrap(),
+                so_lib.to_str().unwrap(),
+                &format!("-Wl,-rpath,{}", tmp.display()),
+                "-o", ext_so.to_str().unwrap(),
+            ])
+            .status()
+            .expect("gcc external consumer failed");
+        assert!(status.success(), "gcc compiling external consumer .so failed");
+
+        // 3. SpadeScript loads BOTH libmathlib.so and third-party libext_consumer.so via load_lib[]!
+        let consumer_ss = format!(r#"
+            var m = [load_lib[{:?}]];
+            write[m.add_scaled[2, 3]];
+            write[m.greet_tag["World"]];
+            write[m.call["add_scaled", 1, 4]];
+            write[m.run[]];
+            write[m.close[]];
+
+            var ext = [load_lib[{:?}]];
+            write[ext.call_c["use_spade_lib", "i64", 2, 3]];
+            write[ext.call_c["c_mul_add", "i64", 6, 7, 10]];
+            write[ext.call_c["c_half", "f64", 9.0]];
+            unload_lib[ext];
+        "#, so_lib.to_string_lossy(), ext_so.to_string_lossy());
+
+        let host = run_source_captured(&consumer_ss, vec![], None).expect("load_lib script failed");
+        assert_eq!(
+            host.output,
+            vec!["50", "hi_World", "50", "0", "True", "100", "52", "4.5"]
+        );
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+#[test]
+fn test_universal_extension_layer() {
+    let src = r#"
+        var pos[Vector2] = [[10.0, 20.0]];
+        var world[Node3D] = [null];
+        write[pos[0]];
+
+        struct Weapon { var name; var dmg = 30; };
+        var w[Weapon] = [Weapon["Excalibur"]];
+        write[w.name];
+
+        var nums = [10, 20, 30,];
+        write[nums.sum[]];
+        write[nums.reverse[]];
+        write[["a", "b", "c",].join["-"]];
+
+        write["hello".reverse[]];
+        write["spadescript".starts_with["spade"]];
+        write["engine.dll".ends_with[".dll"]];
+
+        write[255.to_hex[]];
+        write[10.to_bin[]];
+        var pi_val = 3.14159;
+        write[pi_val.round[2]];
+
+        var d = {
+            "name": "hero",
+            "lvl": 5,
+        };
+        write[d["name"]];
+
+        if [True] {
+            write["if_no_semi_ok"];
+        }
+
+        bench {
+            var sum = [0];
+            loop[100] { sum += 1; };
+        };
+    "#;
+    let host = run_source_captured(src, vec![], None).expect("universal extension test failed");
+    let out = host.output;
+    assert!(out.contains(&"10".to_string()) || out.contains(&"10.0".to_string()));
+    assert!(out.contains(&"Excalibur".to_string()));
+    assert!(out.contains(&"60".to_string()));
+    assert!(out.contains(&"[30, 20, 10]".to_string()));
+    assert!(out.contains(&"a-b-c".to_string()));
+    assert!(out.contains(&"olleh".to_string()));
+    assert!(out.contains(&"True".to_string()));
+    assert!(out.contains(&"0xff".to_string()));
+    assert!(out.contains(&"0b1010".to_string()));
+    assert!(out.contains(&"3.14".to_string()));
+    assert!(out.contains(&"hero".to_string()));
+    assert!(out.contains(&"if_no_semi_ok".to_string()));
+}
+
+#[test]
+fn test_dom_reading_and_json_layer() {
+    let src = r##"
+        var html = "<html><body class='home'><div id='main'><h1>Hello <b>World</b></h1><p class='intro'>Go <a href='/a?x=1&amp;y=2' class='btn primary'>link A</a></p><ul><li>one<li>two<li class='last'>three</ul></div></body></html>";
+        var doc = dom.parse[html];
+        write[doc.tag];
+        write[dom.query[doc, "h1"].text];
+        var link = doc.query["a.btn"];
+        write[link.attr["href"]];
+        write[link.attr["nope"]];
+        write[doc.query_all["li:not(.last)"].len[]];
+        write[doc.query["#main"].elements[].len[]];
+        var data = { "name": "hero", "tags": ["a", "b"], "n": 3 };
+        var back = json.parse[data.to_json[]];
+        write[back.name];
+        write[json.stringify[[1, 2, 3]]];
+        write[json.parse[json.stringify[doc.query["ul"]]].tag];
+        write[html.parse_html[].query["b"].text];
+    "##;
+    let host = run_source_captured(src, vec![], None).expect("dom layer test failed");
+    let out = host.output;
+    assert!(out.contains(&"#document".to_string()));
+    assert!(out.contains(&"Hello World".to_string()));
+    assert!(out.contains(&"/a?x=1&y=2".to_string()));
+    assert!(out.contains(&"null".to_string()));
+    assert!(out.contains(&"2".to_string()));
+    assert!(out.contains(&"3".to_string()));
+    assert!(out.contains(&"hero".to_string()));
+    assert!(out.contains(&"[1,2,3]".to_string()));
+    assert!(out.contains(&"ul".to_string()));
+    assert!(out.contains(&"World".to_string()));
+}
