@@ -1257,6 +1257,7 @@ impl Parser {
             TokenKind::LBracket => {
                 self.advance();
                 let mut items = Vec::new();
+                let mut has_comma = false;
                 while !self.is_eof() && self.peek().kind != TokenKind::RBracket {
                     self.skip_semis();
                     if self.peek().kind == TokenKind::RBracket { break; }
@@ -1267,10 +1268,20 @@ impl Parser {
                     } else {
                         items.push(self.parse_expr()?);
                     }
-                    if self.peek().kind == TokenKind::Comma { self.advance(); } else { break; }
+                    if self.peek().kind == TokenKind::Comma {
+                        has_comma = true;
+                        self.advance();
+                    } else {
+                        break;
+                    }
                 }
                 self.expect(TokenKind::RBracket)?;
-                Ok(Expr::ListLit(items, tok.span))
+                let has_spread = items.iter().any(|it| matches!(it, Expr::Spread { .. }));
+                if !has_comma && !has_spread && items.len() == 1 {
+                    Ok(items.remove(0))
+                } else {
+                    Ok(Expr::ListLit(items, tok.span))
+                }
             }
             TokenKind::LBrace => {
                 self.advance();

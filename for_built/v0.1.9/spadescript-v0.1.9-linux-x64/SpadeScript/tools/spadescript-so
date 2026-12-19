@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""
+spadescript-so — Dedicated Linux Shared Library (.so) Builder & Runner for SpadeScript.
+
+Commands:
+  spadescript-so build-engine     Build libspadescript.so (Rust cdylib) and stage into deps/
+  spadescript-so build <file.ss>  Compile .ss script into standalone <file.so>
+  spadescript-so run <file.so>    Run precompiled .so shared library directly
+  spadescript-so run <file.ss>    Execute script using live libspadescript.so C-ABI
+"""
+
+import ctypes
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def cargo_cmd() -> str:
+    cargo = shutil.which("cargo") or str(Path.home() / ".cargo" / "bin" / "cargo")
+    if not os.path.isfile(cargo):
+        raise RuntimeError("cargo not found in PATH or ~/.cargo/bin")
+    return cargo
+
+
+def build_engine() -> Path:
+    print("[spadescript-so] Building libspadescript.so (release cdylib)...")
+    subprocess.run([cargo_cmd(), "build", "--release", "--lib"], cwd=ROOT, check=True)
+    so_bin = ROOT / "target" / "release" / "libspadescript.so"
+    if not so_bin.is_file():
+        raise RuntimeError(f"Expected library not found at {so_bin}")
+
+    deps = ROOT / "deps"
+    dist = ROOT / "dist" / "so"
+    deps.mkdir(exist_ok=True)
+    dist.mkdir(parents=True, exist_ok=True)
+
+    shutil.copy2(so_bin, deps / "libspadescript.so")
+    shutil.copy2(so_bin, dist / "libspadescript.so")
+    if (ROOT / "include" / "spadescript.h").is_file():
+        shutil.copy2(ROOT / "include" / "spadescript.h", deps / "spadescript.h")
+        shutil.copy2(ROOT / "include" / "spadescript.h", dist / "spadescript.h")
+    print(f"[ok] Staged libspadescript.so -> {deps / 'libspadescript.so'}")
+    return so_bin
+
+
+def run_so(so_path: Path) -> int:
+    lib = ctypes.CDLL(str(so_path.resolve()))
+    if hasattr(lib, "spadescript_entry"):
+        return lib.spadescript_entry()
+    elif hasattr(lib, "main"):
+        return lib.main()
+    raise RuntimeError(f"No spadescript_entry or main found in {so_path}")
+
+
+def run_ss_via_c_abi(ss_path: Path, so_bin: Path) -> int:
+    lib = ctypes.CDLL(str(so_bin.resolve()))
+    src = ss_path.read_text(encoding="utf-8").encode("utf-8")
+    parent = str(ss_path.resolve().parent).encode("utf-8")
+
+    lib.ss_vm_new_from_source.restype = ctypes.c_void_p
+    lib.ss_vm_new_from_source.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+    lib.ss_vm_run_init.restype = ctypes.c_int32
+    lib.ss_vm_run_init.argtypes = [ctypes.c_void_p]
+    lib.ss_vm_last_error.restype = ctypes.c_char_p
+    lib.ss_vm_last_error.argtypes = [ctypes.c_void_p]
+    lib.ss_vm_free.restype = None
+    lib.ss_vm_free.argtypes = [ctypes.c_void_p]
+
+    vm = lib.ss_vm_new_from_source(src, parent)
+    if not vm:
+        print(f"[Error] Failed to compile {ss_path} via libspadescript.so", file=sys.stderr)
+        return 1
+
+    rc = lib.ss_vm_run_init(vm)
+    if rc > 0:
+        err = lib.ss_vm_last_error(vm).decode("utf-8", errors="replace")
+        print(f"[RuntimeError] {err}", file=sys.stderr)
+    lib.ss_vm_free(vm)
+    return rc
+
+
+def main() -> int:
+    if len(sys.argv) < 2:
+        print(__doc__.strip())
+        return 1
+
+    cmd = sys.argv[1]
+    if cmd == "build-engine":
+        build_engine()
+        return 0
+
+    if cmd == "build":
+        if len(sys.argv) < 3:
+            print("Usage: spadescript-so build <file.ss> [-o out.so]")
+            return 1
+        cli = ROOT / "target" / "release" / "spadescript"
+        if not cli.is_file():
+            subprocess.run([cargo_cmd(), "build", "--release"], cwd=ROOT, check=True)
+        args = [str(cli), "build-so"] + sys.argv[2:]
+        return subprocess.run(args).returncode
+
+    if cmd == "run":
+        if len(sys.argv) < 3:
+            print("Usage: spadescript-so run <file.so|file.ss>")
+            return 1
+        target = Path(sys.argv[2])
+        if target.suffix == ".so":
+            return run_so(target)
+        else:
+            so = ROOT / "target" / "release" / "libspadescript.so"
+            if not so.is_file():
+                so = build_engine()
+            return run_ss_via_c_abi(target, so)
+
+    print(f"Unknown command '{cmd}'\n" + __doc__.strip())
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
