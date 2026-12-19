@@ -104,7 +104,7 @@ struct SSVal {
 
 struct SSRaw { uint8_t *data; size_t len; };
 struct SSList { SSVal *items; size_t len; size_t cap; };
-struct SSDic { char **keys; SSVal *vals; size_t len; size_t cap; };
+struct SSDic { char **keys; SSVal *vals; uint64_t *hashes; int64_t *slots; size_t len; size_t cap; size_t slot_mask; };
 struct SSObj { int class_id; SSDic *fields; };
 
 static jmp_buf ss_try_stack[256];
@@ -158,29 +158,69 @@ static inline void ss_list_push(SSList *l, SSVal val) {
     l->items[l->len++] = val;
 }
 
+static inline uint64_t ss_dic_hash(const char *s, size_t n) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < n; i++) { h ^= (unsigned char)s[i]; h *= 1099511628211ULL; }
+    return h;
+}
+static void ss_dic_rehash(SSDic *d, size_t new_tsize) {
+    free(d->slots);
+    d->slots = (int64_t *)malloc(new_tsize * sizeof(int64_t));
+    for (size_t i = 0; i < new_tsize; i++) d->slots[i] = -1;
+    size_t mask = new_tsize - 1;
+    d->slot_mask = mask;
+    for (size_t i = 0; i < d->len; i++) {
+        size_t pos = (size_t)d->hashes[i] & mask;
+        while (d->slots[pos] != -1) pos = (pos + 1) & mask;
+        d->slots[pos] = (int64_t)i;
+    }
+}
 static SSDic *ss_dic_new(void) {
     SSDic *d = (SSDic *)malloc(sizeof(SSDic));
-    d->len = 0; d->cap = 8;
+    d->len = 0; d->cap = 16;
     d->keys = (char **)malloc(d->cap * sizeof(char *));
     d->vals = (SSVal *)malloc(d->cap * sizeof(SSVal));
+    d->hashes = (uint64_t *)malloc(d->cap * sizeof(uint64_t));
+    size_t tsize = 32;
+    d->slots = (int64_t *)malloc(tsize * sizeof(int64_t));
+    for (size_t i = 0; i < tsize; i++) d->slots[i] = -1;
+    d->slot_mask = tsize - 1;
     return d;
 }
 static inline SSVal ss_dic_val(SSDic *d) { SSVal v; v.tag = SS_DIC; v.as.dic = d; return v; }
 static void ss_dic_set(SSDic *d, const char *k, SSVal val) {
-    for (size_t i = 0; i < d->len; i++) {
-        if (strcmp(d->keys[i], k) == 0) { d->vals[i] = val; return; }
+    size_t n = strlen(k);
+    uint64_t h = ss_dic_hash(k, n);
+    size_t pos = (size_t)h & d->slot_mask;
+    while (d->slots[pos] != -1) {
+        int64_t idx = d->slots[pos];
+        if (d->hashes[idx] == h && strcmp(d->keys[idx], k) == 0) { d->vals[idx] = val; return; }
+        pos = (pos + 1) & d->slot_mask;
+    }
+    if ((d->len + 1) * 10 >= (d->slot_mask + 1) * 7) {
+        ss_dic_rehash(d, (d->slot_mask + 1) * 2);
+        pos = (size_t)h & d->slot_mask;
+        while (d->slots[pos] != -1) pos = (pos + 1) & d->slot_mask;
     }
     if (d->len >= d->cap) {
         d->cap *= 2;
         d->keys = (char **)realloc(d->keys, d->cap * sizeof(char *));
         d->vals = (SSVal *)realloc(d->vals, d->cap * sizeof(SSVal));
+        d->hashes = (uint64_t *)realloc(d->hashes, d->cap * sizeof(uint64_t));
     }
-    size_t n = strlen(k);
     char *kc = (char *)malloc(n + 1); memcpy(kc, k, n + 1);
-    d->keys[d->len] = kc; d->vals[d->len] = val; d->len++;
+    size_t idx = d->len++;
+    d->keys[idx] = kc; d->vals[idx] = val; d->hashes[idx] = h; d->slots[pos] = (int64_t)idx;
 }
 static SSVal ss_dic_get(SSDic *d, const char *k) {
-    for (size_t i = 0; i < d->len; i++) if (strcmp(d->keys[i], k) == 0) return d->vals[i];
+    size_t n = strlen(k);
+    uint64_t h = ss_dic_hash(k, n);
+    size_t pos = (size_t)h & d->slot_mask;
+    while (d->slots[pos] != -1) {
+        int64_t idx = d->slots[pos];
+        if (d->hashes[idx] == h && strcmp(d->keys[idx], k) == 0) return d->vals[idx];
+        pos = (pos + 1) & d->slot_mask;
+    }
     ss_throw("Dictionary key not found");
     return ss_null();
 }
@@ -252,6 +292,33 @@ static inline SSVal ss_add(SSVal a, SSVal b) {
     }
     ss_throw("Invalid '+' operands");
     return ss_null();
+}
+
+static inline void ss_str_append_cap(SSVal *dst, size_t *cap, SSVal b) {
+    if (__builtin_expect(dst->tag != SS_STR, 0)) {
+        if (*cap > 0) { free(dst->as.s); *cap = 0; }
+        *dst = ss_add(*dst, b);
+        return;
+    }
+    char *sb = ss_to_cstr(b);
+    size_t lb = (b.tag == SS_STR) ? b.str_len : strlen(sb);
+    size_t la = dst->str_len;
+    size_t need = la + lb + 1;
+    if (__builtin_expect(*cap >= need, 1)) {
+        if (lb > 0) memmove(dst->as.s + la, sb, lb);
+        dst->as.s[la + lb] = '\0';
+        dst->str_len = la + lb;
+        return;
+    }
+    size_t new_cap = (*cap == 0) ? 64 : *cap;
+    while (new_cap < need) new_cap *= 2;
+    char *nbuf = (*cap == 0) ? (char *)malloc(new_cap) : (char *)realloc(dst->as.s, new_cap);
+    if (*cap == 0 && la > 0) memcpy(nbuf, dst->as.s, la);
+    if (lb > 0) memmove(nbuf + la, sb, lb);
+    nbuf[la + lb] = '\0';
+    dst->as.s = nbuf;
+    dst->str_len = la + lb;
+    *cap = new_cap;
 }
 static inline SSVal ss_sub(SSVal a, SSVal b) {
     if (__builtin_expect(a.tag == SS_INT && b.tag == SS_INT, 1)) return ss_int(a.as.i - b.as.i);
@@ -669,6 +736,7 @@ struct CCodegen {
     tmp_id: usize,
     local_scopes: Vec<HashSet<String>>,
     unboxed_ints: HashSet<String>,
+    str_builders: HashSet<String>,
     locked_vars: HashSet<String>,
 }
 
@@ -687,6 +755,7 @@ impl CCodegen {
             tmp_id: 0,
             local_scopes: Vec::new(),
             unboxed_ints: HashSet::new(),
+            str_builders: HashSet::new(),
             locked_vars: HashSet::new(),
         }
     }
@@ -772,9 +841,30 @@ impl CCodegen {
             }
         }
 
+        let mut banned_top = HashSet::new();
+        for d in &fn_decls {
+            for s in &d.body { mark_stmt_all_idents(s, &mut banned_top); }
+        }
+        for (_, cases) in &set_decls {
+            for (e, body) in cases {
+                mark_expr_idents(e, &mut banned_top);
+                for s in body { mark_stmt_all_idents(s, &mut banned_top); }
+            }
+        }
+        for (_, body) in &ev_decls {
+            for s in body { mark_stmt_all_idents(s, &mut banned_top); }
+        }
+        if let Some(ref init) = init_decl {
+            for s in &init.body { mark_stmt_all_idents(s, &mut banned_top); }
+        }
+        let top_str_builders = infer_str_builders(&top_stmts, &banned_top);
+
         let _ = writeln!(self.out, "{C_RUNTIME_PREAMBLE}");
         for g in &self.globals {
             let _ = writeln!(self.out, "static SSVal v_{g};");
+            if top_str_builders.contains(g) {
+                let _ = writeln!(self.out, "static size_t v_{g}_cap = 0;");
+            }
         }
         let _ = writeln!(self.out, "static SSVal v_pi, v_e;");
 
@@ -810,9 +900,11 @@ impl CCodegen {
         let _ = writeln!(self.out, "static void ss_top_level(void) {{");
         let _ = writeln!(self.out, "  v_pi = ss_float({:.17});", std::f64::consts::PI);
         let _ = writeln!(self.out, "  v_e = ss_float({:.17});", std::f64::consts::E);
+        self.str_builders = top_str_builders;
         self.local_scopes.push(self.globals.clone());
         for s in &top_stmts { self.emit_stmt(s, 2)?; }
         self.local_scopes.pop();
+        self.str_builders.clear();
         let _ = writeln!(self.out, "}}");
 
         let _ = writeln!(self.out, "static int ss_is_initialized = 0;");
@@ -885,11 +977,14 @@ impl CCodegen {
             scope.insert(n.clone());
         }
         let saved_unboxed = std::mem::take(&mut self.unboxed_ints);
+        let saved_str_builders = std::mem::take(&mut self.str_builders);
         self.unboxed_ints = infer_unboxed_ints(&d.body, &d.params, &self.globals);
+        self.str_builders = infer_str_builders_fn(&d.body, &d.params, &self.globals);
         self.local_scopes.push(scope);
         for s in &d.body { self.emit_stmt(s, 2)?; }
         self.local_scopes.pop();
         self.unboxed_ints = saved_unboxed;
+        self.str_builders = saved_str_builders;
         let _ = writeln!(self.out, "  ss_call_depth--;\n  return ss_null();\n}}");
         Ok(())
     }
@@ -987,10 +1082,16 @@ impl CCodegen {
                     },
                 };
                 if self.is_declared_local(name) {
+                    if self.str_builders.contains(name) {
+                        let _ = writeln!(self.out, "{pad}if (v_{name}_cap > 0) {{ free(v_{name}.as.s); v_{name}_cap = 0; }}");
+                    }
                     let _ = writeln!(self.out, "{pad}v_{name} = {rhs};");
                 } else {
                     if let Some(top) = self.local_scopes.last_mut() { top.insert(name.clone()); }
                     let _ = writeln!(self.out, "{pad}SSVal v_{name} = {rhs};");
+                    if self.str_builders.contains(name) {
+                        let _ = writeln!(self.out, "{pad}size_t v_{name}_cap = 0;");
+                    }
                 }
             }
             Stmt::LockVar { name, .. } => {
@@ -1010,6 +1111,18 @@ impl CCodegen {
                             let _ = writeln!(self.out, "{pad}v_{name} += {delta}LL;");
                         } else {
                             let rhs = self.emit_int_expr(value)?;
+                            let _ = writeln!(self.out, "{pad}v_{name} = {rhs};");
+                        }
+                    } else if self.str_builders.contains(name) {
+                        if let Expr::Binary { left, op: BinaryOp::Add, right, .. } = value
+                            && let Expr::Ident(ln, _) = left.as_ref()
+                            && ln == name
+                        {
+                            let rhs = self.emit_expr(right)?;
+                            let _ = writeln!(self.out, "{pad}ss_str_append_cap(&v_{name}, &v_{name}_cap, {rhs});");
+                        } else {
+                            let rhs = self.emit_expr(value)?;
+                            let _ = writeln!(self.out, "{pad}if (v_{name}_cap > 0) {{ free(v_{name}.as.s); v_{name}_cap = 0; }}");
                             let _ = writeln!(self.out, "{pad}v_{name} = {rhs};");
                         }
                     } else if let Expr::Binary { left, op, right, .. } = value
@@ -1453,6 +1566,328 @@ fn infer_unboxed_ints(body: &[Stmt], params: &[ParamSpec], globals: &HashSet<Str
         if !changed { break; }
     }
     ints
+}
+
+fn expr_mentions_ident(expr: &Expr, target: &str) -> bool {
+    let mut ids = HashSet::new();
+    mark_expr_idents(expr, &mut ids);
+    ids.contains(target)
+}
+
+fn mark_expr_idents(expr: &Expr, out: &mut HashSet<String>) {
+    match expr {
+        Expr::Ident(n, _) => { out.insert(n.clone()); }
+        Expr::Spread { expr, .. } | Expr::Unary { expr, .. } | Expr::Dbg { expr, .. }
+        | Expr::Cast { expr, .. } | Expr::TypeOf(expr, _) => mark_expr_idents(expr, out),
+        Expr::Lambda { param, body, .. } => { out.insert(param.clone()); mark_expr_idents(body, out); }
+        Expr::ListLit(items, _) => for it in items { mark_expr_idents(it, out); },
+        Expr::DicLit(pairs, _) => for (k, v) in pairs { mark_expr_idents(k, out); mark_expr_idents(v, out); },
+        Expr::FString(parts, _) => for p in parts {
+            if let FStrPart::Interp(e) = p { mark_expr_idents(e, out); }
+        },
+        Expr::Binary { left, right, .. } | Expr::NullCoalesce { left, right, .. } => {
+            mark_expr_idents(left, out); mark_expr_idents(right, out);
+        }
+        Expr::Member { object, .. } | Expr::SafeMember { object, .. } => mark_expr_idents(object, out),
+        Expr::Ternary { cond, then_expr, else_expr, .. } => {
+            mark_expr_idents(cond, out); mark_expr_idents(then_expr, out); mark_expr_idents(else_expr, out);
+        }
+        Expr::Match { scrutinee, arms, .. } => {
+            mark_expr_idents(scrutinee, out);
+            for (pat, body) in arms {
+                if let Some(pe) = pat { mark_expr_idents(pe, out); }
+                mark_expr_idents(body, out);
+            }
+        }
+        Expr::BracketCall { callee, args, .. } => {
+            mark_expr_idents(callee, out);
+            for a in args {
+                match a {
+                    CallArg::Positional(e) | CallArg::Named { value: e, .. } => mark_expr_idents(e, out),
+                }
+            }
+        }
+        Expr::FileOp { args, .. } => for a in args { mark_expr_idents(&a.value, out); },
+        Expr::Random { min, max, seed, .. } => {
+            mark_expr_idents(min, out); mark_expr_idents(max, out);
+            if let Some(s) = seed { mark_expr_idents(s, out); }
+        }
+        Expr::TimerRead { id, .. } | Expr::TimerCmd { id, .. } | Expr::KeyQuery { key: id, .. } => mark_expr_idents(id, out),
+        Expr::FindExpr { needle, haystack, .. } => { mark_expr_idents(needle, out); mark_expr_idents(haystack, out); }
+        Expr::SeparateExpr { target, start, end, .. } => {
+            mark_expr_idents(target, out); mark_expr_idents(start, out); mark_expr_idents(end, out);
+        }
+        Expr::RangeExpr { start, end, .. } => { mark_expr_idents(start, out); mark_expr_idents(end, out); }
+        Expr::Int(_, _) | Expr::Float(_, _) | Expr::Str(_, _) | Expr::RawStr(_, _)
+        | Expr::Bool(_, _) | Expr::Null(_) | Expr::TypeDefault(_, _)
+        | Expr::MouseQuery { .. } | Expr::SubfunctionName(_) | Expr::LabelRoot(_) | Expr::ApiRoot(_) => {}
+    }
+}
+
+fn mark_stmt_all_idents(stmt: &Stmt, out: &mut HashSet<String>) {
+    match stmt {
+        Stmt::VarDecl { name, init, .. } => {
+            out.insert(name.clone());
+            if let Some(e) = init { mark_expr_idents(e, out); }
+        }
+        Stmt::LockVar { name, .. } => { out.insert(name.clone()); }
+        Stmt::Assign { target, value, .. } => {
+            match target {
+                AssignTarget::Var(n) => { out.insert(n.clone()); }
+                AssignTarget::Field { object, .. } => mark_expr_idents(object, out),
+                AssignTarget::Index { object, index } => { mark_expr_idents(object, out); mark_expr_idents(index, out); }
+            }
+            mark_expr_idents(value, out);
+        }
+        Stmt::If { branches, else_branch, .. } => {
+            for (c, b) in branches {
+                if let Some(ce) = c { mark_expr_idents(ce, out); }
+                for s in b { mark_stmt_all_idents(s, out); }
+            }
+            if let Some(eb) = else_branch { for s in eb { mark_stmt_all_idents(s, out); } }
+        }
+        Stmt::While { cond, body, .. } => {
+            mark_expr_idents(cond, out);
+            for s in body { mark_stmt_all_idents(s, out); }
+        }
+        Stmt::Loop { count, body, .. } => {
+            mark_expr_idents(count, out);
+            for s in body { mark_stmt_all_idents(s, out); }
+        }
+        Stmt::ForIn { var_name, iterable, body, .. } => {
+            out.insert(var_name.clone());
+            mark_expr_idents(iterable, out);
+            for s in body { mark_stmt_all_idents(s, out); }
+        }
+        Stmt::UnpackVarDecl { names, init, .. } => {
+            for n in names { out.insert(n.clone()); }
+            mark_expr_idents(init, out);
+        }
+        Stmt::Assert { cond, msg, .. } => {
+            mark_expr_idents(cond, out);
+            if let Some(m) = msg { mark_expr_idents(m, out); }
+        }
+        Stmt::GotoLine { target_line, target_col, stop_at, .. } => {
+            mark_expr_idents(target_line, out); mark_expr_idents(target_col, out);
+            if let Some(sa) = stop_at { mark_expr_idents(sa, out); }
+        }
+        Stmt::Return { value, .. } => { if let Some(v) = value { mark_expr_idents(v, out); } }
+        Stmt::AttemptHandle { try_body, err_var, handle_body, .. } => {
+            out.insert(err_var.clone());
+            for s in try_body { mark_stmt_all_idents(s, out); }
+            for s in handle_body { mark_stmt_all_idents(s, out); }
+        }
+        Stmt::ExprStmt { expr, .. } => mark_expr_idents(expr, out),
+        Stmt::BracketBlockCall { callee, args, block, .. } => {
+            mark_expr_idents(callee, out);
+            for a in args {
+                match a { CallArg::Positional(e) | CallArg::Named { value: e, .. } => mark_expr_idents(e, out), }
+            }
+            for s in block { mark_stmt_all_idents(s, out); }
+        }
+        Stmt::SetDecl { cases, .. } => {
+            for (e, body) in cases {
+                mark_expr_idents(e, out);
+                for s in body { mark_stmt_all_idents(s, out); }
+            }
+        }
+        Stmt::DefineFn(d) => {
+            for s in &d.body { mark_stmt_all_idents(s, out); }
+        }
+        Stmt::ProgramInit { body, .. } | Stmt::EventDecl { body, .. } | Stmt::BracketDef { body, .. } => {
+            for s in body { mark_stmt_all_idents(s, out); }
+        }
+        Stmt::LabelAssign { target_var, init, .. } => {
+            if let Some(tv) = target_var { out.insert(tv.clone()); }
+            if let Some(e) = init { mark_expr_idents(e, out); }
+        }
+        _ => {}
+    }
+}
+
+fn mark_expr_non_builder_uses(expr: &Expr, disq: &mut HashSet<String>) {
+    match expr {
+        Expr::Ident(n, _) => { disq.insert(n.clone()); }
+        Expr::BracketCall { callee, args, .. } => {
+            if matches!(callee.as_ref(), Expr::Ident(fn_name, _) if fn_name == "len" || fn_name == "write") {
+                for a in args {
+                    let e = match a { CallArg::Positional(e) | CallArg::Named { value: e, .. } => e };
+                    if !matches!(e, Expr::Ident(_, _)) {
+                        mark_expr_non_builder_uses(e, disq);
+                    }
+                }
+            } else {
+                mark_expr_non_builder_uses(callee, disq);
+                for a in args {
+                    let e = match a { CallArg::Positional(e) | CallArg::Named { value: e, .. } => e };
+                    mark_expr_non_builder_uses(e, disq);
+                }
+            }
+        }
+        Expr::FString(parts, _) => {
+            for p in parts {
+                if let FStrPart::Interp(e) = p && !matches!(e, Expr::Ident(_, _)) {
+                    mark_expr_non_builder_uses(e, disq);
+                }
+            }
+        }
+        Expr::Binary { left, op, right, .. } => {
+            if matches!(op, BinaryOp::Eq | BinaryOp::Neq | BinaryOp::Lt | BinaryOp::Gt | BinaryOp::Lte | BinaryOp::Gte) {
+                if !matches!(left.as_ref(), Expr::Ident(_, _)) { mark_expr_non_builder_uses(left, disq); }
+                if !matches!(right.as_ref(), Expr::Ident(_, _)) { mark_expr_non_builder_uses(right, disq); }
+            } else {
+                mark_expr_non_builder_uses(left, disq);
+                mark_expr_non_builder_uses(right, disq);
+            }
+        }
+        Expr::Spread { expr, .. } | Expr::Unary { expr, .. } | Expr::Dbg { expr, .. }
+        | Expr::Cast { expr, .. } | Expr::TypeOf(expr, _) => mark_expr_non_builder_uses(expr, disq),
+        Expr::Lambda { param, body, .. } => { disq.insert(param.clone()); mark_expr_non_builder_uses(body, disq); }
+        Expr::ListLit(items, _) => for it in items { mark_expr_non_builder_uses(it, disq); },
+        Expr::DicLit(pairs, _) => for (k, v) in pairs {
+            mark_expr_non_builder_uses(k, disq); mark_expr_non_builder_uses(v, disq);
+        },
+        Expr::NullCoalesce { left, right, .. } => {
+            mark_expr_non_builder_uses(left, disq); mark_expr_non_builder_uses(right, disq);
+        }
+        Expr::Member { object, .. } | Expr::SafeMember { object, .. } => mark_expr_non_builder_uses(object, disq),
+        Expr::Ternary { cond, then_expr, else_expr, .. } => {
+            mark_expr_non_builder_uses(cond, disq);
+            mark_expr_non_builder_uses(then_expr, disq);
+            mark_expr_non_builder_uses(else_expr, disq);
+        }
+        Expr::Match { scrutinee, arms, .. } => {
+            mark_expr_non_builder_uses(scrutinee, disq);
+            for (pat, body) in arms {
+                if let Some(pe) = pat { mark_expr_non_builder_uses(pe, disq); }
+                mark_expr_non_builder_uses(body, disq);
+            }
+        }
+        Expr::FileOp { args, .. } => for a in args { mark_expr_non_builder_uses(&a.value, disq); },
+        Expr::Random { min, max, seed, .. } => {
+            mark_expr_non_builder_uses(min, disq); mark_expr_non_builder_uses(max, disq);
+            if let Some(s) = seed { mark_expr_non_builder_uses(s, disq); }
+        }
+        Expr::TimerRead { id, .. } | Expr::TimerCmd { id, .. } | Expr::KeyQuery { key: id, .. } => mark_expr_non_builder_uses(id, disq),
+        Expr::FindExpr { needle, haystack, .. } => {
+            mark_expr_non_builder_uses(needle, disq); mark_expr_non_builder_uses(haystack, disq);
+        }
+        Expr::SeparateExpr { target, start, end, .. } => {
+            mark_expr_non_builder_uses(target, disq); mark_expr_non_builder_uses(start, disq); mark_expr_non_builder_uses(end, disq);
+        }
+        Expr::RangeExpr { start, end, .. } => {
+            mark_expr_non_builder_uses(start, disq); mark_expr_non_builder_uses(end, disq);
+        }
+        Expr::Int(_, _) | Expr::Float(_, _) | Expr::Str(_, _) | Expr::RawStr(_, _)
+        | Expr::Bool(_, _) | Expr::Null(_) | Expr::TypeDefault(_, _)
+        | Expr::MouseQuery { .. } | Expr::SubfunctionName(_) | Expr::LabelRoot(_) | Expr::ApiRoot(_) => {}
+    }
+}
+
+fn scan_str_builders(
+    stmts: &[Stmt],
+    decls: &mut HashMap<String, usize>,
+    str_inits: &mut HashSet<String>,
+    has_self_append: &mut HashSet<String>,
+    disq: &mut HashSet<String>,
+) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::VarDecl { name, forced_type, init, .. } => {
+                *decls.entry(name.clone()).or_insert(0) += 1;
+                let ty_ok = forced_type.is_none() || forced_type.as_ref() == Some(&ValueType::Str);
+                let init_ok = match init {
+                    None => forced_type.as_ref() == Some(&ValueType::Str),
+                    Some(e) => {
+                        mark_expr_non_builder_uses(e, disq);
+                        !expr_mentions_ident(e, name) && matches!(e, Expr::Str(_, _) | Expr::RawStr(_, _) | Expr::TypeDefault(ValueType::Str, _))
+                    }
+                };
+                if ty_ok && init_ok { str_inits.insert(name.clone()); } else { disq.insert(name.clone()); }
+            }
+            Stmt::Assign { target, value, .. } => match target {
+                AssignTarget::Var(name) => {
+                    if let Expr::Binary { left, op: BinaryOp::Add, right, .. } = value
+                        && let Expr::Ident(ln, _) = left.as_ref()
+                        && ln == name
+                    {
+                        if expr_mentions_ident(right, name) { disq.insert(name.clone()); }
+                        else { has_self_append.insert(name.clone()); }
+                        mark_expr_non_builder_uses(right, disq);
+                    } else {
+                        if !matches!(value, Expr::Str(_, _) | Expr::RawStr(_, _) | Expr::TypeDefault(ValueType::Str, _)) {
+                            disq.insert(name.clone());
+                        }
+                        mark_expr_non_builder_uses(value, disq);
+                    }
+                }
+                AssignTarget::Field { object, .. } => {
+                    mark_expr_non_builder_uses(object, disq);
+                    mark_expr_non_builder_uses(value, disq);
+                }
+                AssignTarget::Index { object, index } => {
+                    mark_expr_non_builder_uses(object, disq);
+                    mark_expr_non_builder_uses(index, disq);
+                    mark_expr_non_builder_uses(value, disq);
+                }
+            },
+            Stmt::If { branches, else_branch, .. } => {
+                for (c, b) in branches {
+                    if let Some(ce) = c { mark_expr_non_builder_uses(ce, disq); }
+                    scan_str_builders(b, decls, str_inits, has_self_append, disq);
+                }
+                if let Some(eb) = else_branch { scan_str_builders(eb, decls, str_inits, has_self_append, disq); }
+            }
+            Stmt::While { cond, body, .. } => {
+                mark_expr_non_builder_uses(cond, disq);
+                scan_str_builders(body, decls, str_inits, has_self_append, disq);
+            }
+            Stmt::Loop { count, body, .. } => {
+                mark_expr_non_builder_uses(count, disq);
+                scan_str_builders(body, decls, str_inits, has_self_append, disq);
+            }
+            Stmt::AttemptHandle { try_body, err_var, handle_body, .. } => {
+                disq.insert(err_var.clone());
+                scan_str_builders(try_body, decls, str_inits, has_self_append, disq);
+                scan_str_builders(handle_body, decls, str_inits, has_self_append, disq);
+            }
+            Stmt::ExprStmt { expr, .. } => mark_expr_non_builder_uses(expr, disq),
+            Stmt::Assert { cond, msg, .. } => {
+                mark_expr_non_builder_uses(cond, disq);
+                if let Some(m) = msg { mark_expr_non_builder_uses(m, disq); }
+            }
+            Stmt::GotoLine { target_line, target_col, stop_at, .. } => {
+                mark_expr_non_builder_uses(target_line, disq);
+                mark_expr_non_builder_uses(target_col, disq);
+                if let Some(sa) = stop_at { mark_expr_non_builder_uses(sa, disq); }
+            }
+            Stmt::Return { value, .. } => {
+                if let Some(v) = value { mark_expr_non_builder_uses(v, disq); }
+            }
+            other => mark_stmt_all_idents(other, disq),
+        }
+    }
+}
+
+fn infer_str_builders(stmts: &[Stmt], banned: &HashSet<String>) -> HashSet<String> {
+    let mut decls = HashMap::new();
+    let mut str_inits = HashSet::new();
+    let mut has_self_append = HashSet::new();
+    let mut disq = banned.clone();
+    scan_str_builders(stmts, &mut decls, &mut str_inits, &mut has_self_append, &mut disq);
+    has_self_append
+        .into_iter()
+        .filter(|n| decls.get(n).copied() == Some(1) && str_inits.contains(n) && !disq.contains(n))
+        .collect()
+}
+
+fn infer_str_builders_fn(body: &[Stmt], params: &[ParamSpec], globals: &HashSet<String>) -> HashSet<String> {
+    let mut banned = globals.clone();
+    for p in params {
+        let pn = match p { ParamSpec::Positional(s) => s, ParamSpec::NamedAlias { local_name, .. } => local_name };
+        banned.insert(pn.clone());
+    }
+    infer_str_builders(body, &banned)
 }
 
 fn order_call_args<'a>(params: &[ParamSpec], args: &'a [CallArg]) -> Vec<Option<&'a Expr>> {

@@ -448,9 +448,11 @@ impl Parser {
                     _ => None,
                 };
                 if let Some(ty) = maybe_ty {
-                    let s = self.advance().span;
-                    self.expect(TokenKind::RBracket)?;
-                    return Ok(Expr::TypeDefault(ty, s));
+                    if !matches!(ty, ValueType::Custom(_)) {
+                        let s = self.advance().span;
+                        self.expect(TokenKind::RBracket)?;
+                        return Ok(Expr::TypeDefault(ty, s));
+                    }
                 }
             }
             items.push(self.parse_expr()?);

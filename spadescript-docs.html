@@ -217,6 +217,7 @@ section.doc-section.collapsed .section-header{margin-bottom:0}
 <a class="side-link" href="#attributes-metadata" data-level="intermediate">Attributes &amp; Metadata</a>
 <a class="side-link" href="#gamedev-syntax" data-level="intermediate">Game Dev &amp; Math Ops</a>
 <a class="side-link" href="#structs-stdlib" data-level="intermediate">Structs, Match &amp; Stdlib</a>
+<a class="side-link" href="#dom-json-stdlib" data-level="intermediate">DOM, JSON &amp; Collection Helpers</a>
 <div class="side-group-title">Professional</div>
 <a class="side-link" href="#nodefig-system" data-level="pro">NodeFig Visual Graphs</a>
 <a class="side-link" href="#terminal-shells" data-level="pro">Terminal &amp; Multi-Shell</a>
@@ -994,6 +995,50 @@ section.doc-section.collapsed .section-header{margin-bottom:0}
       </section>
 
 
+            <section class="doc-section" id="dom-json-stdlib" data-level="intermediate">
+        <div class="section-header">
+          <h2>DOM, JSON &amp; COLLECTION HELPERS</h2>
+          <span class="level-badge badge-intermediate"><i></i>Intermediate</span>
+        </div>
+        <p>
+          Registered standard commands from <code>src/commands.rs</code> for HTML/DOM parsing, querying, and mutation (available via <code>dom.*</code> and node-dictionary methods <code>dic.*</code>), JSON conversion, and extra <code>str.*</code> / <code>list.*</code> helpers.
+        </p>
+        <div class="example-box">
+          <div class="example-top">
+            <span class="example-title"><span class="rn">Click Me to Rename</span><span class="sep">|</span><b>Code Block</b><span class="fname">dom_cycle_check.ss</span></span>
+            <button class="copy-btn" onclick="copyCode(this)">COPY</button>
+          </div>
+          <pre><code><span class="tok-kw">var</span> <span class="tok-var">n</span> = <span class="tok-fn">dom.create</span><span class="tok-brk">[</span><span class="tok-str">"div"</span><span class="tok-brk">]</span>;
+<span class="tok-var">n</span>.<span class="tok-var">children</span> = <span class="tok-brk">[[</span><span class="tok-var">n</span><span class="tok-brk">]]</span>;
+<span class="tok-fn">write</span><span class="tok-brk">[</span><span class="tok-fn">type</span><span class="tok-brk">[</span><span class="tok-var">n</span>.<span class="tok-var">children</span><span class="tok-brk">]]</span>;
+
+<span class="tok-kw">var</span> <span class="tok-var">caught</span> = <span class="tok-brk">[</span><span class="tok-num">0</span><span class="tok-brk">]</span>;
+<span class="tok-kw">attempt</span> { <span class="tok-kw">var</span> <span class="tok-var">_</span> = <span class="tok-fn">dom.text</span><span class="tok-brk">[</span><span class="tok-var">n</span><span class="tok-brk">]</span>; } <span class="tok-kw">handle</span><span class="tok-brk">[</span><span class="tok-var">e</span><span class="tok-brk">]</span> { <span class="tok-var">caught</span> += <span class="tok-num">1</span>; <span class="tok-fn">write</span><span class="tok-brk">[</span><span class="tok-var">e</span><span class="tok-brk">]</span>; };
+<span class="tok-kw">attempt</span> { <span class="tok-kw">var</span> <span class="tok-var">_</span> = <span class="tok-fn">dom.html</span><span class="tok-brk">[</span><span class="tok-var">n</span><span class="tok-brk">]</span>; } <span class="tok-kw">handle</span><span class="tok-brk">[</span><span class="tok-var">e</span><span class="tok-brk">]</span> { <span class="tok-var">caught</span> += <span class="tok-num">1</span>; <span class="tok-fn">write</span><span class="tok-brk">[</span><span class="tok-var">e</span><span class="tok-brk">]</span>; };
+<span class="tok-kw">attempt</span> { <span class="tok-kw">var</span> <span class="tok-var">_</span> = <span class="tok-fn">dom.query</span><span class="tok-brk">[</span><span class="tok-var">n</span>, <span class="tok-str">"span"</span><span class="tok-brk">]</span>; } <span class="tok-kw">handle</span><span class="tok-brk">[</span><span class="tok-var">e</span><span class="tok-brk">]</span> { <span class="tok-var">caught</span> += <span class="tok-num">1</span>; <span class="tok-fn">write</span><span class="tok-brk">[</span><span class="tok-var">e</span><span class="tok-brk">]</span>; };
+<span class="tok-kw">attempt</span> { <span class="tok-kw">var</span> <span class="tok-var">_</span> = <span class="tok-var">n</span>.<span class="tok-fn">to_json</span><span class="tok-brk">[]</span>; } <span class="tok-kw">handle</span><span class="tok-brk">[</span><span class="tok-var">e</span><span class="tok-brk">]</span> { <span class="tok-var">caught</span> += <span class="tok-num">1</span>; <span class="tok-fn">write</span><span class="tok-brk">[</span><span class="tok-var">e</span><span class="tok-brk">]</span>; };
+<span class="tok-fn">write</span><span class="tok-brk">[</span><span class="tok-var">caught</span><span class="tok-brk">]</span>;</code></pre>
+        </div>
+        <div class="callout">
+          <strong>Cycle &amp; Depth Guards:</strong> Traversal calls (<code>dom.text</code>, <code>dom.html</code>, <code>dom.query</code>) throw <code>DOM tree is too deep (or contains a cycle)</code>, and JSON serialization (<code>n.to_json[]</code>) throws <code>json.stringify: value is too deep (or contains a cycle)</code>.
+        </div>
+        <table>
+          <thead>
+            <tr><th>NAMESPACE</th><th>REGISTERED COMMANDS</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>dom.*</code> (Parse / Create)</td><td><code>dom.parse</code>, <code>dom.load</code>, <code>dom.document</code>, <code>dom.fragment</code>, <code>dom.create</code>, <code>dom.refresh</code></td></tr>
+            <tr><td><code>dom.*</code> (Query)</td><td><code>dom.query</code>, <code>dom.query_all</code>, <code>dom.matches</code>, <code>dom.by_id</code>, <code>dom.by_tag</code>, <code>dom.by_class</code>, <code>dom.elements</code></td></tr>
+            <tr><td><code>dom.*</code> (Read)</td><td><code>dom.attr</code>, <code>dom.text</code>, <code>dom.html</code>, <code>dom.inner_html</code>, <code>dom.classes</code>, <code>dom.has_class</code>, <code>dom.title</code>, <code>dom.links</code>, <code>dom.images</code>, <code>dom.meta</code>, <code>dom.forms</code>, <code>dom.table</code>, <code>dom.records</code></td></tr>
+            <tr><td><code>dom.*</code> (Mutate)</td><td><code>dom.append</code>, <code>dom.prepend</code>, <code>dom.remove</code>, <code>dom.remove_all</code>, <code>dom.set_attr</code>, <code>dom.remove_attr</code>, <code>dom.set_text</code>, <code>dom.set_html</code>, <code>dom.add_class</code>, <code>dom.remove_class</code>, <code>dom.toggle_class</code>, <code>dom.clone</code></td></tr>
+            <tr><td><code>dic.*</code></td><td><code>dic.invert</code>, <code>dic.to_json</code>, <code>dic.query</code>, <code>dic.query_all</code>, <code>dic.attr</code>, <code>dic.html</code>, <code>dic.inner_html</code>, <code>dic.elements</code>, <code>dic.classes</code>, <code>dic.matches</code>, <code>dic.by_id</code>, <code>dic.by_tag</code>, <code>dic.by_class</code>, <code>dic.has_class</code>, <code>dic.links</code>, <code>dic.images</code>, <code>dic.meta</code>, <code>dic.forms</code>, <code>dic.table</code>, <code>dic.records</code>, <code>dic.append_child</code>, <code>dic.prepend_child</code>, <code>dic.remove_child</code>, <code>dic.remove_all</code>, <code>dic.set_attr</code>, <code>dic.remove_attr</code>, <code>dic.set_text</code>, <code>dic.set_html</code>, <code>dic.add_class</code>, <code>dic.remove_class</code>, <code>dic.toggle_class</code>, <code>dic.clone_node</code>, <code>dic.refresh</code></td></tr>
+            <tr><td><code>json.*</code></td><td><code>json.parse</code>, <code>json.stringify</code></td></tr>
+            <tr><td><code>str.*</code></td><td><code>str.reverse</code>, <code>str.starts_with</code>, <code>str.ends_with</code>, <code>str.parse_html</code>, <code>str.parse_json</code>, <code>str.parse_fragment</code></td></tr>
+            <tr><td><code>list.*</code></td><td><code>list.sum</code>, <code>list.reverse</code>, <code>list.join</code>, <code>list.to_json</code></td></tr>
+          </tbody>
+        </table>
+      </section>
+
       <section class="doc-section" id="godot-runner" data-level="pro">
         <div class="section-header">
           <h2>SPADESCRIPTRUNNER, C-ABI &amp; GODOT ENGINE BRIDGE</h2>
@@ -1062,6 +1107,7 @@ Player (CharacterBody3D)          <span class="tok-cmt">&lt;-- Standard Godot no
 <tr><td>Game Dev &amp; Ops</td><td><code>+=</code>, <code>-=</code>, <code>*=</code>, <code>/=</code>, <code>**</code>, <code>%</code>, <code>? :</code>, <code>??</code>, <code>?.</code>, <code>deg</code>, <code>ms</code>, <code>for..in</code>, <code>[-1]</code>, <code>...</code>, <code>.sort</code>, <code>|&gt;</code></td></tr>
 <tr><td>Concurrency &amp; AOT</td><td><code>branch</code>, <code>join</code>, <code>branch_event</code>, <code>cores</code>, <code>gc</code>, <code>spadescript build</code>, <code>emit-c</code>, <code>check --json</code>, <code>metadata</code></td></tr>
 <tr><td>Structs &amp; Rich Stdlib</td><td><code>struct</code>, <code>match</code>, <code>repeat</code>, <code>elif</code>, <code>continue</code>, <code>0b</code>, <code>0x</code>, <code>1_000_000</code>, <code>.Push</code>, <code>.Filter</code>, <code>.Map</code>, <code>.Split</code>, <code>.ToInt</code></td></tr>
+<tr><td>DOM, JSON &amp; Helpers</td><td><code>dom.parse</code>, <code>dom.load</code>, <code>dom.document</code>, <code>dom.fragment</code>, <code>dom.create</code>, <code>dom.refresh</code>, <code>dom.query</code>, <code>dom.query_all</code>, <code>dom.matches</code>, <code>dom.by_id</code>, <code>dom.by_tag</code>, <code>dom.by_class</code>, <code>dom.elements</code>, <code>dom.attr</code>, <code>dom.text</code>, <code>dom.html</code>, <code>dom.inner_html</code>, <code>dom.classes</code>, <code>dom.has_class</code>, <code>dom.title</code>, <code>dom.links</code>, <code>dom.images</code>, <code>dom.meta</code>, <code>dom.forms</code>, <code>dom.table</code>, <code>dom.records</code>, <code>dom.append</code>, <code>dom.prepend</code>, <code>dom.remove</code>, <code>dom.remove_all</code>, <code>dom.set_attr</code>, <code>dom.remove_attr</code>, <code>dom.set_text</code>, <code>dom.set_html</code>, <code>dom.add_class</code>, <code>dom.remove_class</code>, <code>dom.toggle_class</code>, <code>dom.clone</code>, <code>dic.invert</code>, <code>dic.to_json</code>, <code>dic.query</code>, <code>dic.query_all</code>, <code>dic.attr</code>, <code>dic.html</code>, <code>dic.inner_html</code>, <code>dic.elements</code>, <code>dic.classes</code>, <code>dic.matches</code>, <code>dic.by_id</code>, <code>dic.by_tag</code>, <code>dic.by_class</code>, <code>dic.has_class</code>, <code>dic.links</code>, <code>dic.images</code>, <code>dic.meta</code>, <code>dic.forms</code>, <code>dic.table</code>, <code>dic.records</code>, <code>dic.append_child</code>, <code>dic.prepend_child</code>, <code>dic.remove_child</code>, <code>dic.remove_all</code>, <code>dic.set_attr</code>, <code>dic.remove_attr</code>, <code>dic.set_text</code>, <code>dic.set_html</code>, <code>dic.add_class</code>, <code>dic.remove_class</code>, <code>dic.toggle_class</code>, <code>dic.clone_node</code>, <code>dic.refresh</code>, <code>json.parse</code>, <code>json.stringify</code>, <code>str.reverse</code>, <code>str.starts_with</code>, <code>str.ends_with</code>, <code>str.parse_html</code>, <code>str.parse_json</code>, <code>str.parse_fragment</code>, <code>list.sum</code>, <code>list.reverse</code>, <code>list.join</code>, <code>list.to_json</code></td></tr>
 <tr><td>Godot Runner &amp; C-ABI</td><td><code>SpadeScriptRunner</code>, <code>SpadeCValue</code>, <code>ss_vm_register_native</code>, <code>ss_get_metadata_json</code>, <code>GD.IsInstanceValid</code></td></tr>
 <tr><td>OOP, Nodes &amp; Systems</td><td><code>class</code>, <code>_loadout_</code>, <code>self</code>, <code>NodeFig</code>, <code>MathNode</code>, <code>file</code>, <code>terminal.file</code>, <code>terminal.command</code>, <code>terminal.run</code>, <code>terminal.get.*</code>, <code>terminal.set.*</code>, <code>terminal.*.shell</code>, <code>get</code>, <code>bracket make</code>, <code>api</code>, <code>api.current.passkey</code>, <code>SpadeScript.load</code></td></tr>
           </tbody>
@@ -1734,6 +1780,78 @@ Player (CharacterBody3D)          <span class="tok-cmt">&lt;-- Standard Godot no
   "desc": "Retrieves a Godot engine singleton via GD.GetSingleton[\"Name\"].",
   "ex": "var srv = [AccessibilityServer.Singleton[]];",
   "topic": "godot-stdlib"
+ },
+ {
+  "sym": "dom.create[ ]",
+  "name": "Create DOM node",
+  "group": "DOM & JSON",
+  "desc": "Creates a DOM element node dictionary for the given tag name.",
+  "ex": "var n = dom.create[\"div\"];",
+  "topic": "dom-json-stdlib"
+ },
+ {
+  "sym": "dom.text[ ]",
+  "name": "DOM text content",
+  "group": "DOM & JSON",
+  "desc": "Extracts text content from a DOM node. Guarded against cycles and excessive depth.",
+  "ex": "attempt { var _ = dom.text[n]; } handle[e] { write[e]; };",
+  "topic": "dom-json-stdlib"
+ },
+ {
+  "sym": "dom.html[ ]",
+  "name": "DOM outer HTML",
+  "group": "DOM & JSON",
+  "desc": "Serializes a DOM node to HTML. Guarded against cycles and excessive depth.",
+  "ex": "attempt { var _ = dom.html[n]; } handle[e] { write[e]; };",
+  "topic": "dom-json-stdlib"
+ },
+ {
+  "sym": "dom.query[ ]",
+  "name": "DOM selector query",
+  "group": "DOM & JSON",
+  "desc": "Queries a DOM node using a CSS selector. Guarded against cycles and excessive depth.",
+  "ex": "attempt { var _ = dom.query[n, \"span\"]; } handle[e] { write[e]; };",
+  "topic": "dom-json-stdlib"
+ },
+ {
+  "sym": ".to_json[]",
+  "name": "Serialize to JSON",
+  "group": "DOM & JSON",
+  "desc": "Registered as dic.to_json / list.to_json. Guarded against cycles and excessive depth via json.stringify.",
+  "ex": "attempt { var _ = n.to_json[]; } handle[e] { write[e]; };",
+  "topic": "dom-json-stdlib"
+ },
+ {
+  "sym": "json.*",
+  "name": "JSON commands",
+  "group": "DOM & JSON",
+  "desc": "Registered in src/commands.rs: json.parse, json.stringify.",
+  "ex": "",
+  "topic": "dom-json-stdlib"
+ },
+ {
+  "sym": "str.parse_*",
+  "name": "String parsers",
+  "group": "DOM & JSON",
+  "desc": "Registered in src/commands.rs: str.parse_html, str.parse_json, str.parse_fragment (plus str.reverse, str.starts_with, str.ends_with).",
+  "ex": "",
+  "topic": "dom-json-stdlib"
+ },
+ {
+  "sym": "list.*",
+  "name": "List helpers",
+  "group": "DOM & JSON",
+  "desc": "Registered in src/commands.rs: list.sum, list.reverse, list.join, list.to_json.",
+  "ex": "",
+  "topic": "dom-json-stdlib"
+ },
+ {
+  "sym": "dic.invert",
+  "name": "Dictionary invert",
+  "group": "DOM & JSON",
+  "desc": "Registered in src/commands.rs alongside dic.to_json and dictionary DOM helper methods.",
+  "ex": "",
+  "topic": "dom-json-stdlib"
  }
 ]
 </script>

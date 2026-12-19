@@ -1,5 +1,6 @@
 use crate::span::SpadeError;
 use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,7 +71,10 @@ pub fn stdlib_math_constants(module: &str) -> Vec<(&'static str, f64)> {
 pub fn random_int_inclusive(rng_state: &mut u64, min: i64, max: i64) -> Result<i64, SpadeError> {
     if min > max { return Err(SpadeError::runtime(format!("random[min, max] requires min <= max ({min} > {max})"))); }
     if *rng_state == 0 {
+        #[cfg(not(target_arch = "wasm32"))]
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0x9E37_79B9_7F4A_7C15);
+        #[cfg(target_arch = "wasm32")]
+        let nanos = crate::wasm_bridge::host_epoch_ms().to_bits().wrapping_mul(0x9E37_79B9_7F4A_7C15);
         *rng_state = nanos ^ 0xA076_1D64_78BD_642F;
     }
     *rng_state = rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);

@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>SpadeScript WebAssembly Playground</title>
+<style>
+  :root { --bg:#0a0a0c; --panel:#131318; --edge:#2c2c38; --text:#e9eaf2; --muted:#8a8c9a; --blue:#5b8cff; --cyan:#27b7ee; --green:#5fe07c; }
+  * { box-sizing:border-box; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  body { margin:0; background:var(--bg); color:var(--text); font-size:13px; line-height:1.55; }
+  header { padding:14px 20px; border-bottom:1px solid var(--edge); display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; background:#0e0e13; }
+  header h1 { margin:0; font-size:16px; color:#fff; }
+  .badge { background:#0d2540; border:1px solid #17407a; color:#7fa4ff; padding:3px 10px; font-size:12px; }
+  main { max-width:1160px; margin:0 auto; padding:20px; display:grid; grid-template-columns:1.2fr 1fr; gap:18px; }
+  @media (max-width:900px) { main { grid-template-columns:1fr; } }
+  .card { background:var(--panel); border:1px solid var(--edge); padding:14px; display:flex; flex-direction:column; gap:10px; }
+  .card h2 { margin:0; font-size:13px; color:var(--muted); text-transform:uppercase; letter-spacing:.5px; }
+  .toolbar { display:flex; flex-wrap:wrap; gap:8px; }
+  button { background:#0d2540; border:1px solid #17407a; color:#8fb2ff; padding:6px 12px; font-weight:700; cursor:pointer; font-size:12px; }
+  button:hover { background:#143f73; color:#fff; border-color:var(--blue); }
+  button.primary { background:#143f73; color:#fff; border-color:var(--cyan); }
+  textarea { width:100%; min-height:330px; background:#0b0b0f; color:#e9eaf2; border:1px solid var(--edge); padding:12px; font-size:13px; line-height:1.5; resize:vertical; outline:none; }
+  textarea:focus { border-color:var(--cyan); }
+  pre { margin:0; background:#0b0b0f; border:1px solid var(--edge); padding:12px; min-height:140px; max-height:260px; overflow:auto; white-space:pre-wrap; word-break:break-word; color:var(--green); }
+  .err { color:#ff7b7b; }
+  #app-mount { background:#0b0b0f; border:1px dashed var(--cyan); padding:14px; min-height:110px; }
+  .ss-counter-box { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+  .ss-pill { background:#191924; border:1px solid var(--edge); padding:4px 10px; color:#fff; }
+</style>
+</head>
+<body>
+<header>
+  <h1>&#9824; SpadeScript WebAssembly Runtime</h1>
+  <span id="status" class="badge">Loading spadescript.wasm...</span>
+</header>
+
+<main>
+  <section class="card">
+    <h2>SpadeScript Source</h2>
+    <div class="toolbar">
+      <button type="button" id="presetDomBtn">Preset: Live Web App (DOM + Clicks)</button>
+      <button type="button" id="presetBenchBtn">Preset: WASM vs JS Speed Duel</button>
+      <button type="button" id="presetCycleBtn">Preset: DOM Tree + Cycle Guards</button>
+    </div>
+    <textarea id="editor" spellcheck="false"></textarea>
+    <div class="toolbar">
+      <button type="button" class="primary" id="mountBtn">Mount Live App (Persistent VM)</button>
+      <button type="button" id="runBtn">Run Once</button>
+      <button type="button" id="checkBtn">Check Syntax</button>
+      <button type="button" id="jsDuelBtn">Run JS Comparison</button>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Live Browser DOM Mount (<code>#app-mount</code>)</h2>
+    <div id="app-mount">Click "Mount Live App" to let SpadeScript render &amp; handle clicks right here!</div>
+
+    <h2>Console Output (<code>write[...]</code>)</h2>
+    <pre id="console"></pre>
+  </section>
+</main>
+
+<script type="text/spadescript">
+write["<script type='text/spadescript'> booted inside Firefox WASM!"];
+</script>
+
+<script src="./spadescript.js"></script>
+<script>
+const PRESET_LIVE_APP = `var count = [0];
+var label = ["SpadeScript in Browser"];
+
+define render[] {
+    var box = dom.create["div", {"class": "ss-counter-box"}];
+    var title = dom.create["span", {"class": "ss-pill"}, f"f(label): f(count)"];
+    var inc = dom.create["button", {"id": "ss-inc"}, "+1 in SpadeScript"];
+    var dec = dom.create["button", {"id": "ss-dec"}, "-1"];
+    var rst = dom.create["button", {"id": "ss-rst"}, "Reset"];
+    dom.append[box, title, inc, dec, rst];
+    web.set_html["#app-mount", dom.html[box]];
+    web.on["#ss-inc", "click", "on_inc"];
+    web.on["#ss-dec", "click", "on_dec"];
+    web.on["#ss-rst", "click", "on_reset"];
+};
+
+define on_inc[] {
+    count = count + 1;
+    write[f"clicked +1 -> count=f(count)"];
+    render[];
+};
+
+define on_dec[] {
+    count = count - 1;
+    write[f"clicked -1 -> count=f(count)"];
+    render[];
+};
+
+define on_reset[] {
+    count = 0;
+    write["reset -> count=0"];
+    render[];
+};
+
+render[];`;
+
+const PRESET_BENCH = `var i = [0];
+var acc = [0];
+start_timer<"arith">[];
+while[i < 50000] then {
+    acc = (acc * 3 + i * 7 + (i % 5)) % 1000000007;
+    if[(i % 2) = 0] then {
+        acc = (acc + i) % 1000000007;
+    };
+    i = i + 1;
+};
+var t_arith = [<timer | "arith">];
+timer<"arith">[clear];
+
+define fib[n] {
+    if[n <= 1] then { return[n]; };
+    return[fib[n - 1] + fib[n - 2]];
+};
+start_timer<"fib">[];
+var f20 = [fib[20]];
+var t_fib = [<timer | "fib">];
+timer<"fib">[clear];
+
+write[f"Spade WASM arith(50k): f(t_arith * 1000) ms | check=f(acc)"];
+write[f"Spade WASM fib(20)   : f(t_fib * 1000) ms | check=f(f20)"];`;
+
+const PRESET_DOM_CYCLE = `var root = dom.create["section", {"id": "card"}];
+var h = dom.create["h3", "Built by SpadeScript DOM"];
+var p = dom.create["p", "Pure Rust DOM engine running in Browser WASM."];
+dom.append[root, h, p];
+web.set_html["#app-mount", dom.html[root]];
+write[dom.html[root]];
+write[f"json=f(root.to_json[])"];
+
+var cyc = dom.create["div"];
+cyc.children = [[cyc]];
+var caught = [0];
+attempt { var _ = dom.text[cyc]; } handle[e] { caught += 1; };
+attempt { var _ = dom.html[cyc]; } handle[e] { caught += 1; };
+attempt { var _ = dom.query[cyc, "span"]; } handle[e] { caught += 1; };
+attempt { var _ = cyc.to_json[]; } handle[e] { caught += 1; };
+write[f"cycle guards caught: f(caught)/4"];`;
+
+(async () => {
+  const statusEl = document.getElementById("status");
+  const consoleEl = document.getElementById("console");
+  const editorEl = document.getElementById("editor");
+  editorEl.value = PRESET_LIVE_APP;
+
+  const log = (msg, isErr = false) => {
+    const span = document.createElement("div");
+    if (isErr) span.className = "err";
+    span.textContent = msg;
+    consoleEl.appendChild(span);
+    consoleEl.scrollTop = consoleEl.scrollHeight;
+  };
+
+  let spade;
+  try {
+    spade = await SpadeScriptWasm.load("./spadescript.wasm", {
+      onWrite: (line) => log(line, false),
+      onError: (err) => log("ERROR: " + err, true),
+    });
+    statusEl.textContent = "WASM Ready (spadescript.wasm)";
+  } catch (e) {
+    statusEl.textContent = "Failed to load WASM";
+    log("Load failed: " + e, true);
+    return;
+  }
+
+  let activeVm = 0;
+  const mountCurrent = () => {
+    consoleEl.textContent = "";
+    if (activeVm) { spade.freeVm(activeVm); activeVm = 0; }
+    activeVm = spade.mountApp(editorEl.value);
+  };
+
+  for (const tag of document.querySelectorAll('script[type="text/spadescript"]')) {
+    spade.run(tag.textContent);
+  }
+
+  activeVm = spade.mountApp(editorEl.value);
+
+  document.getElementById("mountBtn").onclick = mountCurrent;
+  document.getElementById("runBtn").onclick = () => {
+    consoleEl.textContent = "";
+    if (activeVm) { spade.freeVm(activeVm); activeVm = 0; }
+    const res = spade.run(editorEl.value);
+    log(`-- finished in ${res.ms.toFixed(2)} ms --`);
+  };
+  document.getElementById("checkBtn").onclick = () => {
+    consoleEl.textContent = "";
+    const res = spade.check(editorEl.value);
+    if (res.ok) log("Syntax & compile check: OK");
+  };
+  document.getElementById("jsDuelBtn").onclick = () => {
+    const t0 = performance.now();
+    let acc = 0;
+    for (let i = 0; i < 50000; i++) {
+      acc = (acc * 3 + i * 7 + (i % 5)) % 1000000007;
+      if ((i % 2) === 0) acc = (acc + i) % 1000000007;
+    }
+    const tArith = performance.now() - t0;
+    const fib = (n) => (n <= 1 ? n : fib(n - 1) + fib(n - 2));
+    const t1 = performance.now();
+    const f20 = fib(20);
+    const tFib = performance.now() - t1;
+    log(`JS arith(50k): ${tArith.toFixed(3)} ms | check=${acc}`);
+    log(`JS fib(20)   : ${tFib.toFixed(3)} ms | check=${f20}`);
+  };
+
+  document.getElementById("presetDomBtn").onclick = () => { editorEl.value = PRESET_LIVE_APP; mountCurrent(); };
+  document.getElementById("presetBenchBtn").onclick = () => { editorEl.value = PRESET_BENCH; };
+  document.getElementById("presetCycleBtn").onclick = () => { editorEl.value = PRESET_DOM_CYCLE; };
+})();
+</script>
+</body>
+</html>

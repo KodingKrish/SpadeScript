@@ -2,51 +2,73 @@
 set -euo pipefail
 
 # ==============================================================================
-# release_all.sh — Cross-compile SpadeScript for Linux & Windows, stage into
-# for_built/SpadeScript/{binary,libraries,tools,deps}, package release
-# archives + SHA256SUMS.txt, push branch & tag to GitHub, and publish the
-# GitHub Release via REST API.
+# release_all.sh — Unified release automation for SpadeScript:
+#   1. Resolves GitHub tag & auto-increments version (or accepts manual arg).
+#   2. Builds native Linux x64 binary + libspadescript.so.
+#   3. Builds Windows x64 binary + spadescript.dll.
+#   4. Builds WebAssembly (spadescript.wasm) + packages web bundle.
+#   5. Gathers SHA256SUMS.txt for all binaries, libraries, and archives.
+#   6. Commits, tags, creates GitHub Release, and uploads all artifacts.
 # ==============================================================================
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$REPO_ROOT"
 
+OWNER="KodingKrish"
+REPO_NAME="SpadeScript"
+REPO="${GITHUB_REPO:-${OWNER}/${REPO_NAME}}"
 BIN_NAME="${BIN_NAME:-spadescript}"
 PKG_ROOT_NAME="SpadeScript"
-FOR_BUILT_DIR="${FOR_BUILT_DIR:-$REPO_ROOT/for_built}"
-LIBS_SRC_DIR="${LIBS_SRC_DIR:-$REPO_ROOT/libraries}"
-TOOLS_SRC_DIR="${TOOLS_SRC_DIR:-$REPO_ROOT/tools}"
-DEPS_SRC_DIR="${DEPS_SRC_DIR:-$REPO_ROOT/deps}"
-REPO="${GITHUB_REPO:-KodingKrish/SpadeScript}"
+FOR_BUILT_DIR="$REPO_ROOT/for_built"
+LIBS_SRC_DIR="$REPO_ROOT/libraries"
+TOOLS_SRC_DIR="$REPO_ROOT/tools"
+DEPS_SRC_DIR="$REPO_ROOT/deps"
+
+# Check GitHub PAT early if we need it for releases
+if [[ -z "${GH_PAT:-}" ]]; then
+  read -r -s -p "Enter GitHub PAT (leave blank to build local archives only): " GH_PAT_INPUT
+  echo ""
+  GH_PAT="$(printf '%s' "$GH_PAT_INPUT" | tr -d '[:space:]')"
+fi
+
 VERSION="${1:-}"
 
-if [[ -z "$VERSION" && -x "./next_release_ver.sh" ]]; then
-  NEXT_TAG="$(./next_release_ver.sh | awk -F': ' '/Next available release version:/ {print $2; exit}')"
-  if [[ -n "$NEXT_TAG" ]]; then
-    NEXT_VER="${NEXT_TAG#v}"
-    sed -i -E "0,/^version = \".*\"/s//version = \"${NEXT_VER}\"/" Cargo.toml
-    echo "[info] Auto-selected ${NEXT_TAG} and synced Cargo.toml"
+# Auto-version calculation if not supplied
+if [[ -z "$VERSION" ]]; then
+  BASE_VER="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([0-9]+\.[0-9]+\.[0-9]+)".*/\1/')"
+  MAJOR="${BASE_VER%%.*}"
+  REST="${BASE_VER#*.}"
+  MINOR="${REST%%.*}"
+  PATCH="${REST#*.}"
+
+  if [[ -n "${GH_PAT:-}" ]]; then
+    echo "[info] Querying GitHub releases for existing tags..."
+    EXISTING_TAGS="$(curl -fsSL \
+      -H "Authorization: Bearer ${GH_PAT}" \
+      -H "Accept: application/vnd.github+json" \
+      "https://api.github.com/repos/${REPO}/releases?per_page=100" 2>/dev/null \
+      | python3 -c 'import json, sys
+try:
+    data = json.load(sys.stdin)
+    if isinstance(data, list):
+        print("\n".join(r["tag_name"] for r in data if isinstance(r, dict) and "tag_name" in r))
+except Exception:
+    pass' || true)"
+
+    while grep -qx "v${MAJOR}.${MINOR}.${PATCH}" <<< "${EXISTING_TAGS}"; do
+      PATCH=$((PATCH + 1))
+    done
   fi
+
+  VERSION="${MAJOR}.${MINOR}.${PATCH}"
+  sed -i -E "0,/^version = \".*\"/s//version = \"${VERSION}\"/" Cargo.toml
+  echo "[info] Active release version: v${VERSION} (synced to Cargo.toml)"
 fi
 
-if [[ -z "$VERSION" ]]; then
-  VERSION="$(awk -F'"' '/^version[[:space:]]*=/ { print $2; exit }' Cargo.toml)"
-fi
-if [[ -z "$VERSION" ]]; then
-  echo "[error] Could not determine version. Pass it as first arg, e.g. ./release_all.sh v0.1.0" >&2
-  exit 1
-fi
 [[ "$VERSION" == v* ]] && TAG="$VERSION" || TAG="v$VERSION"
-
 BUILT_TAG_DIR="$FOR_BUILT_DIR/$TAG"
 DIST_DIR="$REPO_ROOT/dist/$TAG"
 mkdir -p "$BUILT_TAG_DIR" "$DIST_DIR"
-
-# Target definitions: "label|rust_target|exe_suffix"
-TARGETS=(
-  "linux-x64|x86_64-unknown-linux-gnu|"
-  "windows-x64|x86_64-pc-windows-gnu|.exe"
-)
 
 ensure_target() {
   local target="$1"
@@ -66,59 +88,56 @@ copy_dir_contents() {
   fi
 }
 
-build_and_pack() {
-  local label="$1"
-  local target="$2"
-  local ext="$3"
+# 1. Native desktop targets
+TARGETS=(
+  "linux-x64|x86_64-unknown-linux-gnu|"
+  "windows-x64|x86_64-pc-windows-gnu|.exe"
+)
 
+for entry in "${TARGETS[@]}"; do
+  IFS='|' read -r label target ext <<< "$entry"
   echo ""
   echo "=== Building $label ($target) ==="
   if ! ensure_target "$target"; then
-    echo "[warn] Skipping $label: target $target could not be installed."
-    return 0
+    echo "[warn] Skipping $label: target $target not installed."
+    continue
   fi
 
   if ! cargo build --release --target "$target"; then
-    echo "[warn] Skipping $label: build failed for $target (missing cross-linker/SDK on this host)."
-    return 0
+    echo "[warn] Skipping $label: build failed for $target."
+    continue
   fi
 
-  local out_bin="target/$target/release/${BIN_NAME}${ext}"
+  out_bin="target/$target/release/${BIN_NAME}${ext}"
   if [[ ! -f "$out_bin" ]]; then
-    echo "[warn] Skipping $label: expected binary at $out_bin not found."
-    return 0
+    echo "[warn] Skipping $label: binary $out_bin missing."
+    continue
   fi
 
-  local bundle_parent="$BUILT_TAG_DIR/${BIN_NAME}-${TAG}-${label}"
-  local app_dir="$bundle_parent/${PKG_ROOT_NAME}"
+  bundle_parent="$BUILT_TAG_DIR/${BIN_NAME}-${TAG}-${label}"
+  app_dir="$bundle_parent/${PKG_ROOT_NAME}"
   rm -rf "$bundle_parent"
   mkdir -p "$app_dir/libraries" "$app_dir/tools" "$app_dir/deps"
 
-  # 1. Compiled executable inside for_built/<TAG>/.../SpadeScript/
+  # Copy primary executable
   cp "$out_bin" "$app_dir/${PKG_ROOT_NAME}${ext}"
 
-  # 2. Libraries pulled from the repo's libraries/ folder (e.g. ssmath, mathimaitons)
-  if [[ -d "$LIBS_SRC_DIR" ]]; then
-    copy_dir_contents "$LIBS_SRC_DIR" "$app_dir/libraries"
-    echo "[ok] Copied libraries from $LIBS_SRC_DIR -> $app_dir/libraries"
-  else
-    echo "[warn] Libraries directory '$LIBS_SRC_DIR' not found; leaving $app_dir/libraries empty."
-  fi
-
-  # 3. Tools folder ("the other stuff")
-  if [[ -d "$TOOLS_SRC_DIR" ]]; then
-    copy_dir_contents "$TOOLS_SRC_DIR" "$app_dir/tools"
-    echo "[ok] Copied tools from $TOOLS_SRC_DIR -> $app_dir/tools"
-  fi
-
-  # 4. Deps folder ("the other stuff" + headers + shared libs)
-  copy_dir_contents "$DEPS_SRC_DIR" "$app_dir/deps"
+  # Copy libraries and tools
+  [[ -d "$LIBS_SRC_DIR" ]] && copy_dir_contents "$LIBS_SRC_DIR" "$app_dir/libraries"
+  [[ -d "$TOOLS_SRC_DIR" ]] && copy_dir_contents "$TOOLS_SRC_DIR" "$app_dir/tools"
+  [[ -d "$DEPS_SRC_DIR" ]] && copy_dir_contents "$DEPS_SRC_DIR" "$app_dir/deps"
   [[ -f "include/spadescript.h" ]] && cp "include/spadescript.h" "$app_dir/deps/"
 
-  for lib in "target/$target/release/lib${BIN_NAME}.so" \
-             "target/$target/release/${BIN_NAME}.dll" \
-             "target/$target/release/lib${BIN_NAME}.dylib"; do
-    [[ -f "$lib" ]] && cp "$lib" "$app_dir/deps/"
+  # Copy compiled .so, .dll, and .a artifacts to deps/ AND stage them for root archive upload
+  for libfile in "target/$target/release/lib${BIN_NAME}.so" \
+                 "target/$target/release/${BIN_NAME}.dll" \
+                 "target/$target/release/lib${BIN_NAME}.a" \
+                 "target/$target/release/${BIN_NAME}.lib"; do
+    if [[ -f "$libfile" ]]; then
+      cp "$libfile" "$app_dir/deps/"
+      cp "$libfile" "$DIST_DIR/"
+      echo "[ok] Staged dynamic library: $(basename "$libfile")"
+    fi
   done
 
   [[ -f "README.md" ]] && cp "README.md" "$bundle_parent/"
@@ -130,59 +149,65 @@ build_and_pack() {
       echo "[ok] Packaged $DIST_DIR/${BIN_NAME}-${TAG}-${label}.zip"
     else
       (cd "$BUILT_TAG_DIR" && tar -czf "$DIST_DIR/${BIN_NAME}-${TAG}-${label}.tar.gz" "${BIN_NAME}-${TAG}-${label}")
-      echo "[ok] Packaged $DIST_DIR/${BIN_NAME}-${TAG}-${label}.tar.gz (zip not installed)"
+      echo "[ok] Packaged $DIST_DIR/${BIN_NAME}-${TAG}-${label}.tar.gz"
     fi
   else
     (cd "$BUILT_TAG_DIR" && tar -czf "$DIST_DIR/${BIN_NAME}-${TAG}-${label}.tar.gz" "${BIN_NAME}-${TAG}-${label}")
     echo "[ok] Packaged $DIST_DIR/${BIN_NAME}-${TAG}-${label}.tar.gz"
   fi
-}
-
-for entry in "${TARGETS[@]}"; do
-  IFS='|' read -r label target ext <<< "$entry"
-  build_and_pack "$label" "$target" "$ext"
 done
 
-# Generate checksums only for archives that actually exist
+# 2. WebAssembly Target
+echo ""
+echo "=== Building WebAssembly (wasm32-unknown-unknown) ==="
+if ensure_target "wasm32-unknown-unknown"; then
+  if cargo build --lib --release --target wasm32-unknown-unknown; then
+    mkdir -p web
+    cp "target/wasm32-unknown-unknown/release/${BIN_NAME}.wasm" "web/${BIN_NAME}.wasm"
+    cp "web/${BIN_NAME}.wasm" "$DIST_DIR/${BIN_NAME}-${TAG}.wasm"
+    (cd web && tar -czf "$DIST_DIR/${BIN_NAME}-${TAG}-web.tar.gz" "${BIN_NAME}.wasm" spadescript.js index.html)
+    echo "[ok] Packaged WebAssembly assets -> $DIST_DIR/${BIN_NAME}-${TAG}-web.tar.gz"
+  else
+    echo "[warn] WASM build failed."
+  fi
+fi
+
+# 3. Checksums
+echo ""
+echo "=== Generating Checksums ==="
 shopt -s nullglob
-archives=("$DIST_DIR"/*.tar.gz "$DIST_DIR"/*.zip)
+all_dist_files=("$DIST_DIR"/*)
 shopt -u nullglob
-if [[ ${#archives[@]} -gt 0 ]]; then
+if [[ ${#all_dist_files[@]} -gt 0 ]]; then
   (
     cd "$DIST_DIR"
-    names=()
-    for a in "${archives[@]}"; do
-      [[ -f "$a" ]] && names+=("$(basename "$a")")
-    done
-    sha256sum "${names[@]}" > SHA256SUMS.txt
+    rm -f SHA256SUMS.txt
+    sha256sum * > SHA256SUMS.txt
   )
-  echo "[ok] Wrote SHA256SUMS.txt"
+  echo "[ok] Generated $DIST_DIR/SHA256SUMS.txt"
 fi
 
-# Prompt and sanitize GitHub PAT cleanly
+# 4. GitHub Release (if GH_PAT provided)
 if [[ -z "${GH_PAT:-}" ]]; then
-  read -r -s -p "Enter GitHub PAT: " GH_PAT
   echo ""
-fi
-GH_PAT="$(printf '%s' "$GH_PAT" | tr -d '[:space:]')"
-
-if [[ -z "$GH_PAT" ]]; then
-  echo "[error] GH_PAT is empty; cannot authenticate with GitHub." >&2
-  exit 1
+  echo "=== LOCAL BUILD COMPLETE ($TAG) ==="
+  echo "Artifacts are stored in $DIST_DIR:"
+  ls -lh "$DIST_DIR"
+  exit 0
 fi
 
+echo ""
+echo "=== Publishing Release to GitHub ($TAG) ==="
 AUTH_CODE="$(curl -sS -o /dev/null -w "%{http_code}" \
   -H "Authorization: Bearer ${GH_PAT}" \
   -H "Accept: application/vnd.github+json" \
   https://api.github.com/user)"
 
 if [[ "$AUTH_CODE" != "200" ]]; then
-  echo "[error] GitHub token authentication failed (HTTP $AUTH_CODE). Check token value/scopes and retry." >&2
+  echo "[error] GitHub PAT authentication failed (HTTP $AUTH_CODE)." >&2
   exit 1
 fi
-echo "[ok] GitHub PAT verified (HTTP 200)."
 
-# Commit, tag, and push to GitHub using PAT (and scrub token from origin URL on exit)
 BRANCH="$(git rev-parse --abbrev-ref HEAD)"
 REMOTE_HOST="github.com/${REPO}.git"
 ORIG_REMOTE="$(git remote get-url origin 2>/dev/null || echo "https://${REMOTE_HOST}")"
@@ -199,21 +224,16 @@ git config user.email "${GIT_USER_EMAIL:-KodingKrish@users.noreply.github.com}"
 git add -A
 if ! git diff --cached --quiet; then
   git commit -m "Release $TAG"
-else
-  echo "[info] No staged changes to commit."
 fi
 
 git remote set-url origin "https://KodingKrish:${GH_PAT}@${REMOTE_HOST}"
 git push -u origin "$BRANCH"
 
-if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
-  echo "[info] Tag $TAG already exists locally."
-else
+if ! git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
   git tag -a "$TAG" -m "Release $TAG"
 fi
 git push origin "$TAG"
 
-# Create or fetch GitHub Release and upload assets
 RESP_FILE="$(mktemp)"
 trap 'rm -f "$RESP_FILE"; cleanup_remote' EXIT
 
@@ -221,9 +241,9 @@ HTTP_CODE="$(curl -sS -o "$RESP_FILE" -w "%{http_code}" -X POST \
   -H "Authorization: Bearer ${GH_PAT}" \
   -H "Accept: application/vnd.github+json" \
   "https://api.github.com/repos/${REPO}/releases" \
-  -d "{\"tag_name\":\"${TAG}\",\"name\":\"${TAG}\",\"body\":\"Release ${TAG}\"}")"
+  -d "{\"tag_name\":\"${TAG}\",\"name\":\"${TAG}\",\"body\":\"SpadeScript release ${TAG} with full native binaries, dynamic libraries (.so / .dll), and WebAssembly web runtime.\"}")"
 
-if [[ "$HTTP_CODE" = "422" ]]; then
+if [[ "$HTTP_CODE" == "422" ]]; then
   HTTP_CODE="$(curl -sS -o "$RESP_FILE" -w "%{http_code}" \
     -H "Authorization: Bearer ${GH_PAT}" \
     -H "Accept: application/vnd.github+json" \
@@ -231,7 +251,7 @@ if [[ "$HTTP_CODE" = "422" ]]; then
 fi
 
 if [[ "$HTTP_CODE" != "200" && "$HTTP_CODE" != "201" ]]; then
-  echo "[error] Failed to create/fetch release $TAG (HTTP $HTTP_CODE):" >&2
+  echo "[error] Failed to create or access GitHub release (HTTP $HTTP_CODE):" >&2
   cat "$RESP_FILE" >&2
   echo "" >&2
   exit 1
@@ -240,13 +260,13 @@ fi
 UPLOAD_URL="$(python3 -c 'import json, sys; data = json.load(open(sys.argv[1])); print(data["upload_url"].split("{")[0])' "$RESP_FILE")"
 
 shopt -s nullglob
-assets=("$DIST_DIR"/*.tar.gz "$DIST_DIR"/*.zip "$DIST_DIR"/SHA256SUMS.txt)
+upload_assets=("$DIST_DIR"/*)
 shopt -u nullglob
 
-for asset in "${assets[@]}"; do
+for asset in "${upload_assets[@]}"; do
   [[ -f "$asset" ]] || continue
   fname="$(basename "$asset")"
-  echo "Uploading $fname..."
+  echo "Uploading: $fname..."
   curl -fsSL -X POST \
     -H "Authorization: Bearer ${GH_PAT}" \
     -H "Accept: application/vnd.github+json" \
@@ -258,4 +278,4 @@ done
 
 git remote set-url origin "$CLEAN_REMOTE"
 echo ""
-echo "=== DONE ($TAG) ==="
+echo "=== RELEASE $TAG PUBLISHED SUCCESSFULLY ==="

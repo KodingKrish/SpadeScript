@@ -792,3 +792,49 @@ fn test_dom_reading_and_json_layer() {
     assert!(out.contains(&"ul".to_string()));
     assert!(out.contains(&"World".to_string()));
 }
+
+#[test]
+fn test_dom_html_support_v2() {
+    let src = r##"
+        var page = "<html><head><title>Shop &amp; Co</title><meta name='description' content='Best shop'></head><body><h1>Items &euro;5</h1><table><tr><th>Name</th><th>Price</th></tr><tr><td>Pen</td><td>1</td></tr><tr><td>Ink</td><td>4</td></tr></table><a href='/home'>Home</a> <a href='/buy' class='btn'>Buy <b>now</b></a><form action='/order' method='post'><input name='qty' value='2'><select name='size'><option value='s'>S<option value='m' selected>M</select></form></body></html>";
+        var doc = dom.parse[page];
+        write[dom.title[doc]];
+        write[dom.meta[doc].description];
+        write[dom.query[doc, "h1"].text];
+        write[dom.links[doc]];
+        write[dom.table[doc]];
+        write[dom.records[doc]];
+        write[dom.forms[doc][0].fields[1].value];
+        write[doc.query["body:has(> table)"].tag];
+        write[doc.query_all["tr:nth-child(2n+1)"].len[]];
+        var list = dom.create["ul", { "id": "menu" }];
+        list.append_child[dom.create["li", "one"]];
+        list.append_child[dom.create["li", { "class": "hot" }, "two"]];
+        list.prepend_child[dom.create["li", "zero"]];
+        write[list.html[]];
+        write[list.text];
+        var hot = list.query["li.hot"];
+        hot.add_class["big"];
+        hot.set_attr["data-id", 42];
+        write[hot.html[]];
+        list.remove_child[list.query["li"]];
+        write[dom.text[list]];
+        write[dom.remove_all[doc, "a"]];
+        write[doc.query_all["a"].len[]];
+    "##;
+    let host = run_source_captured(src, vec![], None).expect("dom html v2 test failed");
+    let out = host.output;
+    let has = |s: &str| assert!(out.contains(&s.to_string()), "missing output: {s}");
+    has("Shop & Co");
+    has("Best shop");
+    has("Items \u{20ac}5");
+    has(r#"[{"text": "Home", "href": "/home"}, {"text": "Buy now", "href": "/buy"}]"#);
+    has(r#"[["Name", "Price"], ["Pen", "1"], ["Ink", "4"]]"#);
+    has(r#"[{"Name": "Pen", "Price": "1"}, {"Name": "Ink", "Price": "4"}]"#);
+    has("m");
+    has("body");
+    has(r#"<ul id="menu"><li>zero</li><li>one</li><li class="hot">two</li></ul>"#);
+    has("zeroonetwo");
+    has(r#"<li class="hot big" data-id="42">two</li>"#);
+    has("onetwo");
+}

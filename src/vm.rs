@@ -17,7 +17,29 @@ use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, Ordering as AtomOrd};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
+
+#[derive(Clone, Copy)]
+struct TimerStamp(
+    #[cfg(not(target_arch = "wasm32"))] Instant,
+    #[cfg(target_arch = "wasm32")] f64,
+);
+impl TimerStamp {
+    fn now() -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        { Self(Instant::now()) }
+        #[cfg(target_arch = "wasm32")]
+        { Self(crate::wasm_bridge::host_now_ms() / 1000.0) }
+    }
+    fn elapsed_secs(self) -> f64 {
+        #[cfg(not(target_arch = "wasm32"))]
+        { self.0.elapsed().as_secs_f64() }
+        #[cfg(target_arch = "wasm32")]
+        { ((crate::wasm_bridge::host_now_ms() / 1000.0) - self.0).max(0.0) }
+    }
+}
 
 const MAX_CALL_DEPTH: usize = 256;
 
@@ -602,7 +624,7 @@ pub struct Vm<'a, H: HostIo> {
     module: Arc<CompiledModule>, host: HostRef<'a, H>, stack: Vec<Value>, local_stack: Vec<VarSlot>,
     frames: Vec<CallFrame>, try_stack: Vec<TryFrame>, public_vars: HashMap<String, VarSlot>,
     global_vars: HashMap<String, VarSlot>, labels: HashMap<String, LabelEntry>,
-    builtins: HashMap<String, BuiltinKind>, timers: HashMap<String, Instant>, timer_offsets: HashMap<String, f64>,
+    builtins: HashMap<String, BuiltinKind>, timers: HashMap<String, TimerStamp>, timer_offsets: HashMap<String, f64>,
     jump_counts: HashMap<usize, usize>, rng_state: u64, base_dir: Option<PathBuf>,
     active_imports: HashSet<PathBuf>, scope_pool: Vec<BlockScope>, gc: GcHeap,
     terminal_lines: Vec<String>, window_size: (i64, i64),
@@ -1307,13 +1329,13 @@ impl<'a, H: HostIo> Vm<'a, H> {
             OpCode::TimerRead => {
                 let id = self.pop_val()?.to_spade_string();
                 let off = self.timer_offsets.get(&id).copied().unwrap_or(0.0);
-                let el = self.timers.get(&id).map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
+                let el = self.timers.get(&id).map(|t| t.elapsed_secs()).unwrap_or(0.0);
                 self.stack.push(Value::Float(off + el));
             }
             OpCode::TimerCmd(action) => {
                 let id = self.pop_val()?.to_spade_string();
                 match action.as_str() {
-                    "start" => { self.timers.insert(id, Instant::now()); }
+                    "start" => { self.timers.insert(id, TimerStamp::now()); }
                     "clear" | "reset" | "stop" => { self.timers.remove(&id); self.timer_offsets.remove(&id); }
                     other => return Err(SpadeError::runtime(format!("Unknown timer action '{other}'"))),
                 }
@@ -2268,7 +2290,7 @@ impl<'a, H: HostIo> Vm<'a, H> {
                 let id = nmap.remove("name").or_else(|| args.first().cloned()).map(|v| v.to_spade_string()).unwrap_or_else(|| "1".into());
                 let off = nmap.remove("set").or_else(|| args.get(1).cloned()).map(|v| as_float(&v)).transpose()?.unwrap_or(0.0);
                 self.timer_offsets.insert(id.clone(), off);
-                self.timers.insert(id, Instant::now());
+                self.timers.insert(id, TimerStamp::now());
                 Ok(Value::Null)
             }
             BuiltinKind::TimerClear => {

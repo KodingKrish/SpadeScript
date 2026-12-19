@@ -65,6 +65,11 @@ unsafe fn open_raw(path: &str) -> Result<usize, SpadeError> {
         }
         Ok(h as usize)
     }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = cpath;
+        Err(SpadeError::runtime("Native plugins are not supported on this target"))
+    }
 }
 
 unsafe fn sym_raw(handle: usize, name: &str) -> Option<*mut c_void> {
@@ -79,9 +84,16 @@ unsafe fn sym_raw(handle: usize, name: &str) -> Option<*mut c_void> {
         let p = GetProcAddress(handle as *mut c_void, cname.as_ptr());
         if p.is_null() { None } else { Some(p) }
     }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (handle, cname);
+        None
+    }
 }
 
 unsafe fn close_raw(handle: usize) {
+    #[cfg(not(any(unix, windows)))]
+    let _ = handle;
     #[cfg(unix)]
     unsafe {
         let _ = dlclose(handle as *mut c_void);

@@ -13,6 +13,7 @@ use crate::vm::{ListData, Value};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub type CommandHandler = fn(
@@ -307,6 +308,348 @@ pub const COMMANDS: &[CommandDef] = &[
         handler: crate::dom::cmd_dom_classes,
         c_emit: None,
     },
+    CommandDef {
+        name: "dom.fragment",
+        doc: "Parses an HTML fragment into a list of text/element nodes.",
+        handler: crate::dom::cmd_dom_fragment,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "dom.matches",
+        doc: "True if the node itself matches a CSS selector: dom.matches[node, \"a.btn\"].",
+        handler: crate::dom::cmd_dom_matches,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "dom.by_id",
+        doc: "Element with a given id, or null.",
+        handler: crate::dom::cmd_dom_by_id,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "dom.by_tag",
+        doc: "List of elements with a given tag name.",
+        handler: crate::dom::cmd_dom_by_tag,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "dom.by_class",
+        doc: "List of elements with a given class.",
+        handler: crate::dom::cmd_dom_by_class,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "dom.has_class",
+        doc: "True if the node has a CSS class.",
+        handler: crate::dom::cmd_dom_has_class,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "dom.title",
+        doc: "The page title text, or null.",
+        handler: crate::dom::cmd_dom_title,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "dom.links",
+        doc: "List of { text, href } for every a[href].",
+        handler: crate::dom::cmd_dom_links,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "dom.images",
+        doc: "List of { src, alt } for every img.",
+        handler: crate::dom::cmd_dom_images,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "dom.meta",
+        doc: "Dic of meta name/property -> content.",
+        handler: crate::dom::cmd_dom_meta,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "dom.forms",
+        doc: "List of forms with their named fields.",
+        handler: crate::dom::cmd_dom_forms,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "dom.table",
+        doc: "Rows of a table as a list of lists of cell text.",
+        handler: crate::dom::cmd_dom_table,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "dom.records",
+        doc: "Rows of a table as dics keyed by the header row.",
+        handler: crate::dom::cmd_dom_records,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "dom.create",
+        doc: "Creates an element: dom.create[\"a\", { \"href\": \"/x\" }, \"text\", child].",
+        handler: crate::dom::cmd_dom_create,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "dom.append",
+        doc: "Appends text/nodes to a node (returns the node).",
+        handler: crate::dom::cmd_dom_append,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "dom.prepend",
+        doc: "Prepends text/nodes to a node (returns the node).",
+        handler: crate::dom::cmd_dom_prepend,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "dom.remove",
+        doc: "Removes a child node from a parent: dom.remove[parent, child] -> bool.",
+        handler: crate::dom::cmd_dom_remove,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "dom.remove_all",
+        doc: "Removes every element matching a selector; returns the count.",
+        handler: crate::dom::cmd_dom_remove_all,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "dom.set_attr",
+        doc: "Sets an attribute (true = boolean attribute, false/null removes it).",
+        handler: crate::dom::cmd_dom_set_attr,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "dom.remove_attr",
+        doc: "Removes an attribute; returns true if it existed.",
+        handler: crate::dom::cmd_dom_remove_attr,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "dom.set_text",
+        doc: "Replaces a node's content with text.",
+        handler: crate::dom::cmd_dom_set_text,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "dom.set_html",
+        doc: "Replaces a node's content by parsing HTML.",
+        handler: crate::dom::cmd_dom_set_html,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "dom.add_class",
+        doc: "Adds CSS class(es) to a node.",
+        handler: crate::dom::cmd_dom_add_class,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "dom.remove_class",
+        doc: "Removes CSS class(es) from a node.",
+        handler: crate::dom::cmd_dom_remove_class,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "dom.toggle_class",
+        doc: "Toggles a CSS class; returns true if it is now present.",
+        handler: crate::dom::cmd_dom_toggle_class,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "dom.clone",
+        doc: "Deep copy of a node.",
+        handler: crate::dom::cmd_dom_clone,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "dom.refresh",
+        doc: "Recomputes every text field in a tree after edits.",
+        handler: crate::dom::cmd_dom_refresh,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "str.parse_fragment",
+        doc: "Parses an HTML fragment into a list of nodes.",
+        handler: crate::dom::cmd_dom_fragment,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "dic.matches",
+        doc: "DOM node: does it match a selector.",
+        handler: crate::dom::cmd_dom_matches,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "dic.by_id",
+        doc: "DOM node: element with an id, or null.",
+        handler: crate::dom::cmd_dom_by_id,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "dic.by_tag",
+        doc: "DOM node: elements with a tag name.",
+        handler: crate::dom::cmd_dom_by_tag,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "dic.by_class",
+        doc: "DOM node: elements with a class.",
+        handler: crate::dom::cmd_dom_by_class,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "dic.has_class",
+        doc: "DOM node: has a CSS class.",
+        handler: crate::dom::cmd_dom_has_class,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "dic.links",
+        doc: "DOM node: list of { text, href } for every a[href].",
+        handler: crate::dom::cmd_dom_links,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "dic.images",
+        doc: "DOM node: list of { src, alt } for every img.",
+        handler: crate::dom::cmd_dom_images,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "dic.meta",
+        doc: "DOM node: dic of meta name/property -> content.",
+        handler: crate::dom::cmd_dom_meta,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "dic.forms",
+        doc: "DOM node: forms with their named fields.",
+        handler: crate::dom::cmd_dom_forms,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "dic.table",
+        doc: "DOM node: table rows as lists of cell text.",
+        handler: crate::dom::cmd_dom_table,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "dic.records",
+        doc: "DOM node: table rows as dics keyed by the header row.",
+        handler: crate::dom::cmd_dom_records,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "dic.append_child",
+        doc: "DOM node: append text/nodes.",
+        handler: crate::dom::cmd_dom_append,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "dic.prepend_child",
+        doc: "DOM node: prepend text/nodes.",
+        handler: crate::dom::cmd_dom_prepend,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "dic.remove_child",
+        doc: "DOM node: remove a child node.",
+        handler: crate::dom::cmd_dom_remove,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "dic.remove_all",
+        doc: "DOM node: remove every element matching a selector.",
+        handler: crate::dom::cmd_dom_remove_all,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "dic.set_attr",
+        doc: "DOM node: set an attribute.",
+        handler: crate::dom::cmd_dom_set_attr,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "dic.remove_attr",
+        doc: "DOM node: remove an attribute.",
+        handler: crate::dom::cmd_dom_remove_attr,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "dic.set_text",
+        doc: "DOM node: replace content with text.",
+        handler: crate::dom::cmd_dom_set_text,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "dic.set_html",
+        doc: "DOM node: replace content by parsing HTML.",
+        handler: crate::dom::cmd_dom_set_html,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "dic.add_class",
+        doc: "DOM node: add CSS class(es).",
+        handler: crate::dom::cmd_dom_add_class,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "dic.remove_class",
+        doc: "DOM node: remove CSS class(es).",
+        handler: crate::dom::cmd_dom_remove_class,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "dic.toggle_class",
+        doc: "DOM node: toggle a CSS class.",
+        handler: crate::dom::cmd_dom_toggle_class,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "dic.clone_node",
+        doc: "DOM node: deep copy.",
+        handler: crate::dom::cmd_dom_clone,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "dic.refresh",
+        doc: "DOM node: recompute every text field in the tree.",
+        handler: crate::dom::cmd_dom_refresh,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "web.set_html",
+        doc: "Browser WASM: sets innerHTML of selector: web.set_html['#app', html].",
+        handler: cmd_web_set_html,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "web.set_text",
+        doc: "Browser WASM: sets textContent of selector: web.set_text['#id', text].",
+        handler: cmd_web_set_text,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "web.get_value",
+        doc: "Browser WASM: reads input/element value: web.get_value['#input'].",
+        handler: cmd_web_get_value,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "web.on",
+        doc: "Browser WASM: binds DOM event to SpadeScript fn: web.on['#btn', 'click', 'on_click'].",
+        handler: cmd_web_on,
+        c_emit: None,
+    },
+    CommandDef {
+        name: "web.alert",
+        doc: "Browser WASM: calls window.alert[msg].",
+        handler: cmd_web_alert,
+        c_emit: None,
+    },
 ];
 
 pub fn lookup_command(name: &str) -> Option<&'static CommandDef> {
@@ -338,10 +681,13 @@ pub fn dispatch_command(
 // ---------------------------------------------------------------------------
 
 fn cmd_now_ms(_rec: Option<Value>, _args: Vec<Value>, _named: Vec<(String, Value)>) -> Result<Value, SpadeError> {
+    #[cfg(not(target_arch = "wasm32"))]
     let ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
+    #[cfg(target_arch = "wasm32")]
+    let ms = crate::wasm_bridge::host_epoch_ms() as i64;
     Ok(Value::Int(ms))
 }
 
@@ -564,4 +910,45 @@ fn cmd_float_round(rec: Option<Value>, args: Vec<Value>, _named: Vec<(String, Va
     let factor = 10.0f64.powi(digits);
     let rounded = (val * factor).round() / factor;
     Ok(Value::Float(rounded))
+}
+
+
+fn cmd_web_set_html(_rec: Option<Value>, args: Vec<Value>, _named: Vec<(String, Value)>) -> Result<Value, SpadeError> {
+    if args.len() < 2 {
+        return Err(SpadeError::runtime("web.set_html[selector, html] requires 2 arguments"));
+    }
+    crate::wasm_bridge::dom_set_html(&args[0].to_spade_string(), &args[1].to_spade_string())?;
+    Ok(Value::Null)
+}
+
+fn cmd_web_set_text(_rec: Option<Value>, args: Vec<Value>, _named: Vec<(String, Value)>) -> Result<Value, SpadeError> {
+    if args.len() < 2 {
+        return Err(SpadeError::runtime("web.set_text[selector, text] requires 2 arguments"));
+    }
+    crate::wasm_bridge::dom_set_text(&args[0].to_spade_string(), &args[1].to_spade_string())?;
+    Ok(Value::Null)
+}
+
+fn cmd_web_get_value(_rec: Option<Value>, args: Vec<Value>, _named: Vec<(String, Value)>) -> Result<Value, SpadeError> {
+    let sel = args.first().ok_or_else(|| SpadeError::runtime("web.get_value[selector] requires 1 argument"))?.to_spade_string();
+    let v = crate::wasm_bridge::dom_get_value(&sel)?;
+    Ok(Value::Str(Rc::new(v)))
+}
+
+fn cmd_web_on(_rec: Option<Value>, args: Vec<Value>, _named: Vec<(String, Value)>) -> Result<Value, SpadeError> {
+    if args.len() < 3 {
+        return Err(SpadeError::runtime("web.on[selector, event, fn_name] requires 3 arguments"));
+    }
+    crate::wasm_bridge::dom_on(
+        &args[0].to_spade_string(),
+        &args[1].to_spade_string(),
+        &args[2].to_spade_string(),
+    )?;
+    Ok(Value::Null)
+}
+
+fn cmd_web_alert(_rec: Option<Value>, args: Vec<Value>, _named: Vec<(String, Value)>) -> Result<Value, SpadeError> {
+    let msg = args.first().map(|v| v.to_spade_string()).unwrap_or_default();
+    crate::wasm_bridge::host_alert(&msg)?;
+    Ok(Value::Null)
 }

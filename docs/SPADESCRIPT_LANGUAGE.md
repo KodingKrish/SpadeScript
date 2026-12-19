@@ -478,3 +478,36 @@ Automatically generated and updated whenever SpadeScript finishes compiling.
 - **Syntax:** `define add[a, b] { ... }`
 - **Easy explanation:** Performs add in the SpadeScript runtime/language.
 
+
+## Added Functions
+
+### `add_step`
+
+- **Category:** Script Function
+- **Syntax:** `define add_step[a, b] { ... }`
+- **Easy explanation:** Performs add step in the SpadeScript runtime/language.
+
+
+## Added Functions
+
+### `get_val`
+
+- **Category:** Script Function
+- **Syntax:** `define get_val[self] { ... }`
+- **Easy explanation:** Performs get val in the SpadeScript runtime/language.
+
+### `step`
+
+- **Category:** Script Function
+- **Syntax:** `define step[self, d] { ... }`
+- **Easy explanation:** Performs step in the SpadeScript runtime/language.
+
+
+## Added Functions
+
+### `f`
+
+- **Category:** Script Function
+- **Syntax:** `define f[arr] { ... }`
+- **Easy explanation:** Performs f in the SpadeScript runtime/language.
+

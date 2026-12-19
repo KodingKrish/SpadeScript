@@ -13,6 +13,7 @@ pub mod span;
 pub mod stdlib;
 pub mod token;
 pub mod vm;
+pub mod wasm_bridge;
 
 use crate::bytecode::CompiledModule;
 use crate::compiler::Compiler;
