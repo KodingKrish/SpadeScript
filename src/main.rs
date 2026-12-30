@@ -1,3 +1,12 @@
+// ============================================================================
+// Core Rules of SpadeScript (see src/lib.rs):
+//   1. Simple when you want it, complex when you want it (Never Need)
+//   2. Set and forget
+//   3. Simplicity, understanding, and flexibility matter more
+//   4. Fits everywhere, light, yet EXTREMELY fast
+//   5. More forgiving than HTML
+// ============================================================================
+
 use spadescript::bytecode::CompiledModule;
 use spadescript::codegen_c::{build_native_executable, build_native_shared_object, build_native_windows_dll, compile_to_c};
 use spadescript::span::SpadeError;
@@ -263,19 +272,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if !force_vm && let Some(code) = try_auto_native_run(&input_path) {
                         process::exit(code);
                     }
-                    load_module(&input_path).and_then(|m| {
-                        let mut host = StdHostIo;
-                        Vm::new(m, &mut host, input_path.parent().map(|p| p.to_path_buf())).run()
-                    })
+                    {
+                        let t_load = std::time::Instant::now();
+                        load_module(&input_path).and_then(|m| {
+                            let load_ns = t_load.elapsed().as_nanos() as u64;
+                            let mut host = StdHostIo;
+                            let mut vm = Vm::new(m, &mut host, input_path.parent().map(|p| p.to_path_buf()));
+                            vm.set_profile_load_ns(load_ns);
+                            vm.run()
+                        })
+                    }
                 }
             } else {
                 if !force_vm && let Some(code) = try_auto_native_run(&input_path) {
                     process::exit(code);
                 }
-                load_module(&input_path).and_then(|m| {
-                    let mut host = StdHostIo;
-                    Vm::new(m, &mut host, input_path.parent().map(|p| p.to_path_buf())).run()
-                })
+                {
+                    let t_load = std::time::Instant::now();
+                    load_module(&input_path).and_then(|m| {
+                        let load_ns = t_load.elapsed().as_nanos() as u64;
+                        let mut host = StdHostIo;
+                        let mut vm = Vm::new(m, &mut host, input_path.parent().map(|p| p.to_path_buf()));
+                        vm.set_profile_load_ns(load_ns);
+                        vm.run()
+                    })
+                }
             }
         }
         _ => {

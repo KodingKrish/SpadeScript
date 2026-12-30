@@ -5,3 +5,6 @@
 /archive/build_artifacts/
 push_with_pat.sh
 push.sh
+*.bak.*
+/for_built/
+/stress_complex_suite/results/

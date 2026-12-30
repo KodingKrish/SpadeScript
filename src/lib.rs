@@ -1,3 +1,16 @@
+//! # The 5 Core Rules of SpadeScript
+//!
+//! 1. **Simple when you want it, complex when you want it (Never Need):**
+//!    Start small with zero boilerplate; advanced power is always optional.
+//! 2. **Set and forget:**
+//!    The toolchain, optimizer, and runtime handle speed and safety automatically.
+//! 3. **Simplicity, understanding, and flexibility matter more:**
+//!    Never trade clarity or user freedom for rigid rules or magic complexity.
+//! 4. **Fits everywhere, light, yet EXTREMELY fast:**
+//!    Small, portable, zero-bloat binaries and VM — without sacrificing native speed.
+//! 5. **More forgiving than HTML:**
+//!    Keep runtime and parsing forgiving; optimizations must always preserve fallback behavior.
+
 pub mod ast;
 pub mod bytecode;
 pub mod codegen_c;
@@ -14,6 +27,8 @@ pub mod stdlib;
 pub mod token;
 pub mod vm;
 pub mod wasm_bridge;
+pub mod web_server;
+pub mod tcp;
 
 use crate::bytecode::CompiledModule;
 use crate::compiler::Compiler;

@@ -1,3 +1,12 @@
+// ============================================================================
+// Core Rules of SpadeScript (see src/lib.rs):
+//   1. Simple when you want it, complex when you want it (Never Need)
+//   2. Set and forget
+//   3. Simplicity, understanding, and flexibility matter more
+//   4. Fits everywhere, light, yet EXTREMELY fast
+//   5. More forgiving than HTML
+// ============================================================================
+
 use crate::ast::{ParamSpec, ValueType, Visibility};
 use crate::bytecode::{Chunk, CmpKind, CompiledModule, Constant, OpCode};
 use crate::compiler::Compiler;
@@ -617,8 +626,856 @@ impl BlockScope {
 }
 
 #[derive(Debug, Clone)] enum LabelEntry { Alias(String), Namespace(Rc<RefCell<NamespaceData>>) }
-#[derive(Debug, Clone)] struct CallFrame { chunk: Arc<Chunk>, ip: usize, local_base: usize, local_len: usize, scopes: Vec<BlockScope>, fn_label: Option<String>, return_to_caller: bool }
+const NUM_PROF_BUCKETS: usize = 22;
+const PROF_SAMPLE_MASK: u64 = 31;
+const PROF_SAMPLE_MULT: u64 = 32;
+
+const PROF_BUCKET_NAMES: [&str; NUM_PROF_BUCKETS] = [
+    "LoadConst/Push",
+    "LoadVar",
+    "StoreVar",
+    "LoadLocal",
+    "StoreLocal/Decl",
+    "IncLocal",
+    "GetLocalList",
+    "GetLocalListOff",
+    "SetLocalListOff",
+    "SetIndex",
+    "Add/Sub/Mul",
+    "Div/Mod",
+    "Cmp (Eq/Lt/..)",
+    "Bool (And/Or/Not/Neg)",
+    "Jump/JumpIfFalse",
+    "CmpJumpF (fused)",
+    "Call1 (idx/fn)",
+    "Call0/2/N",
+    "Return/Halt",
+    "Cold/Other",
+    "BinLI/LL (fused)",
+    "Pop",
+];
+
+#[inline]
+fn fast_op_bucket(fop: FastOp) -> (usize, bool) {
+    match fop {
+        FastOp::PushInt(_) | FastOp::PushFloat(_) | FastOp::PushBool(_) | FastOp::PushNull => (0, false),
+        FastOp::LoadVar(_) => (1, false),
+        FastOp::LoadLocal(_) => (3, false),
+        FastOp::StoreLocal(_) => (4, false),
+        FastOp::IncLocal { .. } => (5, false),
+        FastOp::GetLocalList { .. } => (6, true),
+        FastOp::GetLocalListOff { .. } => (7, true),
+        FastOp::SetLocalListOff { .. } => (8, true),
+        FastOp::SetIndex => (9, true),
+        FastOp::BinOp(FastBinOp::Add | FastBinOp::Sub | FastBinOp::Mul) => (10, false),
+        FastOp::BinOp(FastBinOp::Div | FastBinOp::Mod) => (11, false),
+        FastOp::BinOp(_) => (12, false),
+        FastOp::And | FastOp::Or | FastOp::Not | FastOp::Neg => (13, false),
+        FastOp::BinLI { .. } | FastOp::BinLL { .. } | FastOp::BinLIStore { .. } | FastOp::BinLLStore { .. } => (20, false),
+        FastOp::CmpLIJumpF { .. } | FastOp::CmpLLJumpF { .. } => (15, false),
+        FastOp::Jump(_) | FastOp::JumpIfFalse(_) => (14, false),
+        FastOp::Call1 => (16, false),
+        FastOp::Pop => (21, false),
+        FastOp::Orig(_) => (19, false),
+    }
+}
+
+fn profile_classify(op: &OpCode) -> (usize, bool, Option<&str>) {
+    match op {
+        OpCode::LoadConst(_) => (0, false, None),
+        OpCode::LoadVar(n) => (1, false, Some(n.as_str())),
+        OpCode::StoreVar(n) => (2, false, Some(n.as_str())),
+        OpCode::LoadLocal(_) => (3, false, None),
+        OpCode::DeclareLocal { .. } | OpCode::StoreLocal(_) | OpCode::LockLocal(_) => (4, false, None),
+        OpCode::IncLocal(_, _) => (5, false, None),
+        OpCode::GetLocalList(_, _) => (6, false, None),
+        OpCode::GetLocalListOffset(_, _, _) => (7, false, None),
+        OpCode::SetLocalListOffset(_, _, _) => (8, false, None),
+        OpCode::SetIndex => (9, false, None),
+        OpCode::Add | OpCode::Sub | OpCode::Mul => (10, false, None),
+        OpCode::Div | OpCode::Mod => (11, false, None),
+        OpCode::Eq | OpCode::Neq | OpCode::Lt | OpCode::Gt | OpCode::Lte | OpCode::Gte => (12, false, None),
+        OpCode::And | OpCode::Or | OpCode::Not | OpCode::Neg => (13, false, None),
+        OpCode::Jump(_) | OpCode::JumpIfFalse(_) => (14, false, None),
+        OpCode::CmpLocalJumpFalse { .. } => (15, false, None),
+        OpCode::Call1 => (16, false, None),
+        OpCode::Call0 | OpCode::Call2 | OpCode::Call { .. } => (17, false, None),
+        OpCode::Return(_) | OpCode::Halt => (18, false, None),
+        OpCode::Pop => (21, false, None),
+        _ => (19, true, None),
+    }
+}
+
+fn prof_json_esc(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            '\r' => o.push_str("\\r"),
+            '\t' => o.push_str("\\t"),
+            c => o.push(c),
+        }
+    }
+    o
+}
+
+struct ProfileSection {
+    name: String,
+    wall_ns: u64,
+    fast_ops: u64,
+    orig_ops: u64,
+    unlowered_ops: u64,
+    cold_ops: u64,
+    fn_calls: u64,
+    builtin_calls: u64,
+    builtin_ns: u64,
+    var_cache_hits: u64,
+    var_cache_misses: u64,
+    list_ops: u64,
+    gc_runs: u64,
+    gc_ns: u64,
+    top_fn: String,
+    top_fn_ns: u64,
+    top_op: String,
+    top_op_cnt: u64,
+    top_var: String,
+    top_var_hits: u64,
+}
+
+struct VmProfile {
+    enabled: bool,
+    load_ns: u64,
+    clock_overhead_ns: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    run_start: Option<Instant>,
+    #[cfg(not(target_arch = "wasm32"))]
+    last_section_t: Option<Instant>,
+    #[cfg(not(target_arch = "wasm32"))]
+    active_slice_t0: Option<Instant>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    active_slice_fid: usize,
+    total_wall_ns: u64,
+    total_ops: u64,
+    fast_ops: u64,
+    orig_ops: u64,
+    unlowered_ops: u64,
+    cold_ops: u64,
+    sample_ns: u64,
+    op_counts: [u64; NUM_PROF_BUCKETS],
+    op_ns: [u64; NUM_PROF_BUCKETS],
+    line_stats: HashMap<usize, (u64, u64)>,
+    var_counts: HashMap<String, u64>,
+    var_cache_hits: u64,
+    var_cache_misses: u64,
+    total_fn_calls: u64,
+    fn_calls: Vec<u64>,
+    fn_self_ns: Vec<u64>,
+    fn_ops: Vec<u64>,
+    slice_sub_ns: u64,
+    builtin_calls: u64,
+    builtin_ns: u64,
+    builtin_stats: HashMap<String, (u64, u64)>,
+    gc_runs: u64,
+    gc_freed: u64,
+    gc_ns: u64,
+    list_ops: u64,
+    // Snapshot baselines for per-SS_METRIC deltas
+    snap_fast_ops: u64,
+    snap_orig_ops: u64,
+    snap_unlowered_ops: u64,
+    snap_cold_ops: u64,
+    snap_fn_calls: u64,
+    snap_builtin_calls: u64,
+    snap_builtin_ns: u64,
+    snap_var_hits: u64,
+    snap_var_misses: u64,
+    snap_list_ops: u64,
+    snap_gc_runs: u64,
+    snap_gc_ns: u64,
+    snap_op_counts: [u64; NUM_PROF_BUCKETS],
+    snap_fn_self_ns: Vec<u64>,
+    snap_var_counts: HashMap<String, u64>,
+    sections: Vec<ProfileSection>,
+}
+
+impl VmProfile {
+    fn new(enabled: bool) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        let clock_overhead_ns = if enabled {
+            let mut best = u64::MAX;
+            for _ in 0..64 {
+                let t0 = Instant::now();
+                let dt = t0.elapsed().as_nanos() as u64;
+                if dt < best { best = dt; }
+            }
+            best
+        } else {
+            0
+        };
+        #[cfg(target_arch = "wasm32")]
+        let clock_overhead_ns = 0u64;
+
+        Self {
+            enabled,
+            load_ns: 0,
+            clock_overhead_ns,
+            #[cfg(not(target_arch = "wasm32"))]
+            run_start: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            last_section_t: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            active_slice_t0: None,
+            active_slice_fid: 0,
+            total_wall_ns: 0,
+            total_ops: 0,
+            fast_ops: 0,
+            orig_ops: 0,
+            unlowered_ops: 0,
+            cold_ops: 0,
+            sample_ns: 0,
+            op_counts: [0; NUM_PROF_BUCKETS],
+            op_ns: [0; NUM_PROF_BUCKETS],
+            line_stats: HashMap::new(),
+            var_counts: HashMap::new(),
+            var_cache_hits: 0,
+            var_cache_misses: 0,
+            total_fn_calls: 0,
+            fn_calls: Vec::new(),
+            fn_self_ns: Vec::new(),
+            fn_ops: Vec::new(),
+            slice_sub_ns: 0,
+            builtin_calls: 0,
+            builtin_ns: 0,
+            builtin_stats: HashMap::new(),
+            gc_runs: 0,
+            gc_freed: 0,
+            gc_ns: 0,
+            list_ops: 0,
+            snap_fast_ops: 0,
+            snap_orig_ops: 0,
+            snap_unlowered_ops: 0,
+            snap_cold_ops: 0,
+            snap_fn_calls: 0,
+            snap_builtin_calls: 0,
+            snap_builtin_ns: 0,
+            snap_var_hits: 0,
+            snap_var_misses: 0,
+            snap_list_ops: 0,
+            snap_gc_runs: 0,
+            snap_gc_ns: 0,
+            snap_op_counts: [0; NUM_PROF_BUCKETS],
+            snap_fn_self_ns: Vec::new(),
+            snap_var_counts: HashMap::new(),
+            sections: Vec::new(),
+        }
+    }
+
+    fn start_run(&mut self) {
+        if !self.enabled { return; }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let now = Instant::now();
+            self.run_start = Some(now);
+            self.last_section_t = Some(now);
+        }
+    }
+
+    #[inline]
+    fn ensure_fn_slot(&mut self, fid: usize) {
+        if fid >= self.fn_calls.len() {
+            let new_len = fid + 1;
+            self.fn_calls.resize(new_len, 0);
+            self.fn_self_ns.resize(new_len, 0);
+            self.fn_ops.resize(new_len, 0);
+        }
+    }
+
+    #[inline]
+    fn record_fn_call(&mut self, fn_idx: usize) {
+        let fid = fn_idx + 1;
+        self.ensure_fn_slot(fid);
+        self.fn_calls[fid] += 1;
+        self.total_fn_calls += 1;
+    }
+
+    #[inline]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    fn add_fn_self_ns(&mut self, fid: usize, dt_ns: u64) {
+        self.ensure_fn_slot(fid);
+        self.fn_self_ns[fid] += dt_ns;
+    }
+
+    #[inline]
+    fn record_fast_op(&mut self, fid: usize, bucket: usize, is_list: bool, sampled: bool, line: usize, dt_adj_ns: u64) {
+        self.total_ops += 1;
+        self.fast_ops += 1;
+        self.op_counts[bucket] += 1;
+        if is_list { self.list_ops += 1; }
+        self.ensure_fn_slot(fid);
+        self.fn_ops[fid] += 1;
+        if sampled {
+            let scaled = dt_adj_ns.saturating_mul(PROF_SAMPLE_MULT);
+            self.sample_ns += scaled;
+            self.op_ns[bucket] += scaled;
+            if line > 0 {
+                let e = self.line_stats.entry(line).or_insert((0, 0));
+                e.0 += PROF_SAMPLE_MULT;
+                e.1 += scaled;
+            }
+        }
+    }
+
+    #[inline]
+    fn record_orig_op(&mut self, fid: usize, bucket: usize, is_cold: bool, sampled: bool, line: usize, dt_adj_ns: u64) {
+        self.total_ops += 1;
+        self.orig_ops += 1;
+        if is_cold { self.cold_ops += 1; }
+        self.op_counts[bucket] += 1;
+        self.ensure_fn_slot(fid);
+        self.fn_ops[fid] += 1;
+        if sampled {
+            let scaled = dt_adj_ns.saturating_mul(PROF_SAMPLE_MULT);
+            self.sample_ns += scaled;
+            self.op_ns[bucket] += scaled;
+            if line > 0 {
+                let e = self.line_stats.entry(line).or_insert((0, 0));
+                e.0 += PROF_SAMPLE_MULT;
+                e.1 += scaled;
+            }
+        }
+    }
+
+    #[inline]
+    fn record_unlowered_op(&mut self, fid: usize, bucket: usize, is_cold: bool, sampled: bool, line: usize, dt_adj_ns: u64) {
+        self.total_ops += 1;
+        self.unlowered_ops += 1;
+        if is_cold { self.cold_ops += 1; }
+        self.op_counts[bucket] += 1;
+        self.ensure_fn_slot(fid);
+        self.fn_ops[fid] += 1;
+        if sampled {
+            let scaled = dt_adj_ns.saturating_mul(PROF_SAMPLE_MULT);
+            self.sample_ns += scaled;
+            self.op_ns[bucket] += scaled;
+            if line > 0 {
+                let e = self.line_stats.entry(line).or_insert((0, 0));
+                e.0 += PROF_SAMPLE_MULT;
+                e.1 += scaled;
+            }
+        }
+    }
+
+    #[inline]
+    fn record_var(&mut self, name: &str, cache_hit: bool) {
+        if cache_hit { self.var_cache_hits += 1; } else { self.var_cache_misses += 1; }
+        if let Some(c) = self.var_counts.get_mut(name) {
+            *c += 1;
+        } else {
+            self.var_counts.insert(name.to_string(), 1);
+        }
+    }
+
+    #[inline]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    fn record_builtin(&mut self, name: &str, dt_ns: u64) {
+        self.builtin_calls += 1;
+        self.builtin_ns += dt_ns;
+        self.slice_sub_ns += dt_ns;
+        if let Some(e) = self.builtin_stats.get_mut(name) {
+            e.0 += 1;
+            e.1 += dt_ns;
+        } else {
+            self.builtin_stats.insert(name.to_string(), (1, dt_ns));
+        }
+    }
+
+    #[inline]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    fn record_gc(&mut self, freed: usize, dt_ns: u64) {
+        self.gc_runs += 1;
+        self.gc_freed += freed as u64;
+        self.gc_ns += dt_ns;
+        self.slice_sub_ns += dt_ns;
+    }
+
+    fn finish_section(&mut self, name: &str, module: &CompiledModule) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let wall_ns = {
+            let now = Instant::now();
+            if let Some(st0) = self.active_slice_t0 {
+                let sdt = now.duration_since(st0).as_nanos() as u64;
+                let self_dt = sdt.saturating_sub(self.slice_sub_ns);
+                self.add_fn_self_ns(self.active_slice_fid, self_dt);
+                self.active_slice_t0 = Some(now);
+                self.slice_sub_ns = 0;
+            }
+            let dt = self.last_section_t.map(|s| now.duration_since(s).as_nanos() as u64).unwrap_or(0);
+            self.last_section_t = Some(now);
+            dt
+        };
+        #[cfg(target_arch = "wasm32")]
+        let wall_ns = 0u64;
+
+        if self.snap_fn_self_ns.len() < self.fn_self_ns.len() {
+            self.snap_fn_self_ns.resize(self.fn_self_ns.len(), 0);
+        }
+        let mut top_fn = String::new();
+        let mut top_fn_ns = 0u64;
+        for i in 0..self.fn_self_ns.len() {
+            let d = self.fn_self_ns[i].saturating_sub(self.snap_fn_self_ns[i]);
+            if d > top_fn_ns {
+                top_fn_ns = d;
+                top_fn = if i == 0 {
+                    "<top_level>".to_string()
+                } else {
+                    module.functions.get(i - 1).map(|f| f.name.clone()).unwrap_or_else(|| format!("fn#{i}"))
+                };
+            }
+            self.snap_fn_self_ns[i] = self.fn_self_ns[i];
+        }
+
+        let mut top_op = String::new();
+        let mut top_op_cnt = 0u64;
+        for b in 0..NUM_PROF_BUCKETS {
+            let d = self.op_counts[b].saturating_sub(self.snap_op_counts[b]);
+            if d > top_op_cnt {
+                top_op_cnt = d;
+                top_op = PROF_BUCKET_NAMES[b].to_string();
+            }
+            self.snap_op_counts[b] = self.op_counts[b];
+        }
+
+        let mut top_var = String::new();
+        let mut top_var_hits = 0u64;
+        for (k, &v) in &self.var_counts {
+            let prev = self.snap_var_counts.get(k).copied().unwrap_or(0);
+            let d = v.saturating_sub(prev);
+            if d > top_var_hits {
+                top_var_hits = d;
+                top_var = k.clone();
+            }
+        }
+        self.snap_var_counts = self.var_counts.clone();
+
+        self.sections.push(ProfileSection {
+            name: name.to_string(),
+            wall_ns,
+            fast_ops: self.fast_ops - self.snap_fast_ops,
+            orig_ops: self.orig_ops - self.snap_orig_ops,
+            unlowered_ops: self.unlowered_ops - self.snap_unlowered_ops,
+            cold_ops: self.cold_ops - self.snap_cold_ops,
+            fn_calls: self.total_fn_calls - self.snap_fn_calls,
+            builtin_calls: self.builtin_calls - self.snap_builtin_calls,
+            builtin_ns: self.builtin_ns - self.snap_builtin_ns,
+            var_cache_hits: self.var_cache_hits - self.snap_var_hits,
+            var_cache_misses: self.var_cache_misses - self.snap_var_misses,
+            list_ops: self.list_ops - self.snap_list_ops,
+            gc_runs: self.gc_runs - self.snap_gc_runs,
+            gc_ns: self.gc_ns - self.snap_gc_ns,
+            top_fn,
+            top_fn_ns,
+            top_op,
+            top_op_cnt,
+            top_var,
+            top_var_hits,
+        });
+
+        self.snap_fast_ops = self.fast_ops;
+        self.snap_orig_ops = self.orig_ops;
+        self.snap_unlowered_ops = self.unlowered_ops;
+        self.snap_cold_ops = self.cold_ops;
+        self.snap_fn_calls = self.total_fn_calls;
+        self.snap_builtin_calls = self.builtin_calls;
+        self.snap_builtin_ns = self.builtin_ns;
+        self.snap_var_hits = self.var_cache_hits;
+        self.snap_var_misses = self.var_cache_misses;
+        self.snap_list_ops = self.list_ops;
+        self.snap_gc_runs = self.gc_runs;
+        self.snap_gc_ns = self.gc_ns;
+    }
+
+    fn emit_report(&mut self, module: &CompiledModule) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(s) = self.run_start {
+            self.total_wall_ns = s.elapsed().as_nanos() as u64;
+        }
+
+        let mut ops: Vec<(usize, u64, u64)> = (0..NUM_PROF_BUCKETS)
+            .filter(|&i| self.op_counts[i] > 0)
+            .map(|i| (i, self.op_counts[i], self.op_ns[i]))
+            .collect();
+        ops.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)));
+
+        let mut lines: Vec<(usize, u64, u64)> = self.line_stats.iter().map(|(&l, &(c, ns))| (l, c, ns)).collect();
+        lines.sort_by(|a, b| b.2.cmp(&a.2).then(b.1.cmp(&a.1)));
+
+        let mut vars: Vec<(String, u64)> = self.var_counts.iter().map(|(k, &v)| (k.clone(), v)).collect();
+        vars.sort_by(|a, b| b.1.cmp(&a.1));
+
+        let mut funcs: Vec<(String, u64, u64, u64)> = Vec::new();
+        for i in 0..self.fn_self_ns.len() {
+            let calls = self.fn_calls[i];
+            let fops = self.fn_ops[i];
+            let ns = self.fn_self_ns[i];
+            if calls == 0 && fops == 0 && ns == 0 { continue; }
+            let name = if i == 0 {
+                "<top_level>".to_string()
+            } else {
+                module.functions.get(i - 1).map(|f| f.name.clone()).unwrap_or_else(|| format!("fn#{}", i - 1))
+            };
+            funcs.push((name, calls, fops, ns));
+        }
+        funcs.sort_by(|a, b| b.3.cmp(&a.3).then(b.2.cmp(&a.2)));
+
+        let mut builtins: Vec<(String, u64, u64)> = self.builtin_stats.iter().map(|(k, &(c, ns))| (k.clone(), c, ns)).collect();
+        builtins.sort_by(|a, b| b.2.cmp(&a.2).then(b.1.cmp(&a.1)));
+
+        let tot_ops = self.total_ops.max(1);
+        let fast_pct = (self.fast_ops as f64) * 100.0 / (tot_ops as f64);
+        let orig_pct = (self.orig_ops as f64) * 100.0 / (tot_ops as f64);
+        let cold_pct = (self.cold_ops as f64) * 100.0 / (tot_ops as f64);
+
+        eprintln!(
+            "=== SPADESCRIPT VM PROFILE (load={:.2}ms, vm={:.2}ms, ops={}, fast={:.1}%, orig={:.1}%, cold={:.2}%) ===",
+            self.load_ns as f64 / 1e6,
+            self.total_wall_ns as f64 / 1e6,
+            self.total_ops,
+            fast_pct, orig_pct, cold_pct
+        );
+        eprintln!(
+            "  Calls: {} user | {} builtins ({:.2}ms) | GC: {} runs, {} freed ({:.2}ms) | VarCache: {} hits / {} misses",
+            self.total_fn_calls, self.builtin_calls, self.builtin_ns as f64 / 1e6,
+            self.gc_runs, self.gc_freed, self.gc_ns as f64 / 1e6,
+            self.var_cache_hits, self.var_cache_misses
+        );
+
+        let ops_json: Vec<String> = ops.iter().map(|(i, c, ns)| {
+            format!("{{\"op\":\"{}\",\"count\":{},\"ns\":{}}}", PROF_BUCKET_NAMES[*i], c, ns)
+        }).collect();
+        let lines_json: Vec<String> = lines.iter().take(12).map(|(l, c, ns)| {
+            format!("{{\"line\":{},\"count\":{},\"ns\":{}}}", l, c, ns)
+        }).collect();
+        let vars_json: Vec<String> = vars.iter().take(12).map(|(k, c)| {
+            format!("{{\"name\":\"{}\",\"count\":{}}}", prof_json_esc(k), c)
+        }).collect();
+        let funcs_json: Vec<String> = funcs.iter().take(15).map(|(name, calls, fops, ns)| {
+            format!(
+                "{{\"name\":\"{}\",\"calls\":{},\"ops\":{},\"self_ns\":{}}}",
+                prof_json_esc(name), calls, fops, ns
+            )
+        }).collect();
+        let builtins_json: Vec<String> = builtins.iter().take(10).map(|(name, calls, ns)| {
+            format!("{{\"name\":\"{}\",\"calls\":{},\"ns\":{}}}", prof_json_esc(name), calls, ns)
+        }).collect();
+        let sections_json: Vec<String> = self.sections.iter().map(|s| {
+            format!(
+                "{{\"name\":\"{}\",\"wall_ns\":{},\"fast_ops\":{},\"orig_ops\":{},\"unlowered_ops\":{},\"cold_ops\":{},\"fn_calls\":{},\"builtin_calls\":{},\"builtin_ns\":{},\"var_cache_hits\":{},\"var_cache_misses\":{},\"list_ops\":{},\"gc_runs\":{},\"gc_ns\":{},\"top_fn\":\"{}\",\"top_fn_ns\":{},\"top_op\":\"{}\",\"top_op_cnt\":{},\"top_var\":\"{}\",\"top_var_hits\":{}}}",
+                prof_json_esc(&s.name), s.wall_ns, s.fast_ops, s.orig_ops, s.unlowered_ops, s.cold_ops,
+                s.fn_calls, s.builtin_calls, s.builtin_ns, s.var_cache_hits, s.var_cache_misses,
+                s.list_ops, s.gc_runs, s.gc_ns,
+                prof_json_esc(&s.top_fn), s.top_fn_ns,
+                prof_json_esc(&s.top_op), s.top_op_cnt,
+                prof_json_esc(&s.top_var), s.top_var_hits
+            )
+        }).collect();
+
+        eprintln!(
+            "SPADE_PROFILE_JSON={{\"load_ns\":{},\"wall_ns\":{},\"clock_overhead_ns\":{},\"total_ops\":{},\"fast_ops\":{},\"orig_ops\":{},\"unlowered_ops\":{},\"cold_ops\":{},\"total_ns\":{},\"fn_calls\":{},\"builtin_calls\":{},\"builtin_ns\":{},\"var_cache_hits\":{},\"var_cache_misses\":{},\"list_ops\":{},\"gc_runs\":{},\"gc_freed\":{},\"gc_ns\":{},\"ops\":[{}],\"funcs\":[{}],\"builtins\":[{}],\"lines\":[{}],\"vars\":[{}],\"sections\":[{}]}}",
+            self.load_ns, self.total_wall_ns, self.clock_overhead_ns,
+            self.total_ops, self.fast_ops, self.orig_ops, self.unlowered_ops, self.cold_ops, self.sample_ns,
+            self.total_fn_calls, self.builtin_calls, self.builtin_ns,
+            self.var_cache_hits, self.var_cache_misses, self.list_ops,
+            self.gc_runs, self.gc_freed, self.gc_ns,
+            ops_json.join(","), funcs_json.join(","), builtins_json.join(","),
+            lines_json.join(","), vars_json.join(","), sections_json.join(",")
+        );
+    }
+}
+
+#[derive(Debug, Clone)] struct CallFrame { chunk: Arc<Chunk>, ip: usize, local_base: usize, local_len: usize, scopes: Vec<BlockScope>, fn_label: Option<String>, return_to_caller: bool, var_cache: Vec<usize>, fn_idx: Option<usize> }
 #[derive(Debug, Clone)] struct TryFrame { frame_depth: usize, scope_depth: usize, catch_ip: usize, err_var: String }
+
+
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum FastBinOp { Add = 0, Sub = 1, Mul = 2, Div = 3, Mod = 4, Eq = 5, Neq = 6, Lt = 7, Gt = 8, Lte = 9, Gte = 10 }
+
+fn opcode_to_fast_bin(op: &OpCode) -> Option<FastBinOp> {
+    Some(match op {
+        OpCode::Add => FastBinOp::Add, OpCode::Sub => FastBinOp::Sub, OpCode::Mul => FastBinOp::Mul,
+        OpCode::Div => FastBinOp::Div, OpCode::Mod => FastBinOp::Mod,
+        OpCode::Eq => FastBinOp::Eq, OpCode::Neq => FastBinOp::Neq,
+        OpCode::Lt => FastBinOp::Lt, OpCode::Gt => FastBinOp::Gt,
+        OpCode::Lte => FastBinOp::Lte, OpCode::Gte => FastBinOp::Gte,
+        _ => return None,
+    })
+}
+
+fn opcode_to_cmp(op: &OpCode) -> Option<CmpKind> {
+    Some(match op {
+        OpCode::Lt => CmpKind::Lt, OpCode::Gt => CmpKind::Gt,
+        OpCode::Lte => CmpKind::Lte, OpCode::Gte => CmpKind::Gte,
+        OpCode::Eq => CmpKind::Eq, OpCode::Neq => CmpKind::Neq,
+        _ => return None,
+    })
+}
+
+#[derive(Clone)]
+enum VarIc {
+    None,
+    Func(usize),
+    Builtin(BuiltinKind),
+}
+
+#[derive(Clone, Copy)]
+enum FastOp {
+    PushInt(i64),
+    PushFloat(f64),
+    PushBool(bool),
+    PushNull,
+    LoadVar(u32),
+    LoadLocal(u32),
+    StoreLocal(u32),
+    IncLocal { slot: u32, delta: i64 },
+    GetLocalList { arr: u32, idx: u32 },
+    GetLocalListOff { arr: u32, idx: u32, delta: i64 },
+    SetLocalListOff { arr: u32, idx: u32, delta: i64 },
+    SetIndex,
+    BinOp(FastBinOp),
+    And,
+    Or,
+    Not,
+    Neg,
+    BinLI { slot: u32, op: FastBinOp, imm: i64 },
+    BinLL { a: u32, b: u32, op: FastBinOp },
+    BinLIStore { dst: u32, slot: u32, op: FastBinOp, imm: i64 },
+    BinLLStore { dst: u32, a: u32, b: u32, op: FastBinOp },
+    CmpLIJumpF { slot: u32, cmp: CmpKind, target: u32, imm: i64 },
+    CmpLLJumpF { a: u32, b: u32, cmp: CmpKind, target: u32 },
+    Jump(u32),
+    JumpIfFalse(u32),
+    Call1,
+    Pop,
+    Orig(u32),
+}
+
+struct FastChunk {
+    ops: Vec<FastOp>,
+    orig_ips: Vec<usize>,
+    orig_to_fast: Vec<usize>,
+    var_ic: RefCell<Vec<VarIc>>,
+}
+
+fn lower_fast_chunk(chunk: &Chunk) -> Option<Rc<FastChunk>> {
+    let code = &chunk.code;
+    let n = code.len();
+    if n == 0 { return None; }
+    let mut targets = vec![false; n + 1];
+    for op in code {
+        match op {
+            OpCode::PushTry { .. } | OpCode::JumpSource { .. } => return None,
+            OpCode::Jump(t) | OpCode::JumpIfFalse(t) | OpCode::CmpLocalJumpFalse { target: t, .. } => {
+                if *t <= n { targets[*t] = true; } else { return None; }
+            }
+            _ => {}
+        }
+    }
+
+    let const_int = |idx: usize| -> Option<i64> {
+        match chunk.constants.get(idx)? { Constant::Int(v) => Some(*v), _ => None }
+    };
+
+    let mut ops = Vec::with_capacity(n);
+    let mut orig_ips = Vec::with_capacity(n);
+    let mut orig_to_fast = vec![usize::MAX; n + 1];
+    let mut i = 0usize;
+    while i < n {
+        orig_to_fast[i] = ops.len();
+        let no_mid = |end_excl: usize| -> bool {
+            end_excl <= n && (i + 1..end_excl).all(|k| !targets[k])
+        };
+
+        // 4-op: LoadLocal(a), LoadConst(Int(c)), Cmp, JumpIfFalse(t)
+        if i + 3 < n && no_mid(i + 4)
+            && let OpCode::LoadLocal(a) = code[i]
+            && let OpCode::LoadConst(ci) = code[i + 1]
+            && let Some(imm) = const_int(ci)
+            && let Some(cmp) = opcode_to_cmp(&code[i + 2])
+            && let OpCode::JumpIfFalse(tgt) = code[i + 3]
+        {
+            ops.push(FastOp::CmpLIJumpF { slot: a as u32, cmp, target: tgt as u32, imm });
+            orig_ips.push(i);
+            i += 4;
+            continue;
+        }
+
+        // 4-op: LoadLocal(a), LoadConst(Int(c)), ArithOp, StoreLocal(dst)
+        if i + 3 < n && no_mid(i + 4)
+            && let OpCode::LoadLocal(a) = code[i]
+            && let OpCode::LoadConst(ci) = code[i + 1]
+            && let Some(imm) = const_int(ci)
+            && let Some(bop) = opcode_to_fast_bin(&code[i + 2])
+            && let OpCode::StoreLocal(dst) = code[i + 3]
+        {
+            ops.push(FastOp::BinLIStore { dst: dst as u32, slot: a as u32, op: bop, imm });
+            orig_ips.push(i);
+            i += 4;
+            continue;
+        }
+
+        // 4-op: LoadLocal(a), LoadLocal(b), ArithOp, StoreLocal(dst)
+        if i + 3 < n && no_mid(i + 4)
+            && let OpCode::LoadLocal(a) = code[i]
+            && let OpCode::LoadLocal(b) = code[i + 1]
+            && let Some(bop) = opcode_to_fast_bin(&code[i + 2])
+            && let OpCode::StoreLocal(dst) = code[i + 3]
+        {
+            ops.push(FastOp::BinLLStore { dst: dst as u32, a: a as u32, b: b as u32, op: bop });
+            orig_ips.push(i);
+            i += 4;
+            continue;
+        }
+
+        // 3-op: LoadLocal(a), LoadConst(Int(c)), BinOp
+        if i + 2 < n && no_mid(i + 3)
+            && let OpCode::LoadLocal(a) = code[i]
+            && let OpCode::LoadConst(ci) = code[i + 1]
+            && let Some(imm) = const_int(ci)
+            && let Some(bop) = opcode_to_fast_bin(&code[i + 2])
+        {
+            ops.push(FastOp::BinLI { slot: a as u32, op: bop, imm });
+            orig_ips.push(i);
+            i += 3;
+            continue;
+        }
+
+        // 3-op: LoadLocal(a), LoadLocal(b), BinOp
+        if i + 2 < n && no_mid(i + 3)
+            && let OpCode::LoadLocal(a) = code[i]
+            && let OpCode::LoadLocal(b) = code[i + 1]
+            && let Some(bop) = opcode_to_fast_bin(&code[i + 2])
+        {
+            ops.push(FastOp::BinLL { a: a as u32, b: b as u32, op: bop });
+            orig_ips.push(i);
+            i += 3;
+            continue;
+        }
+
+        let fop = match &code[i] {
+            OpCode::LoadConst(ci) => match chunk.constants.get(*ci)? {
+                Constant::Int(v) => FastOp::PushInt(*v),
+                Constant::Float(v) => FastOp::PushFloat(*v),
+                Constant::Bool(v) => FastOp::PushBool(*v),
+                Constant::Null => FastOp::PushNull,
+                _ => FastOp::Orig(i as u32),
+            },
+            OpCode::LoadVar(_) => FastOp::LoadVar(i as u32),
+            OpCode::LoadLocal(s) => FastOp::LoadLocal(*s as u32),
+            OpCode::StoreLocal(s) => FastOp::StoreLocal(*s as u32),
+            OpCode::IncLocal(s, d) => FastOp::IncLocal { slot: *s as u32, delta: *d },
+            OpCode::GetLocalList(a, b) => FastOp::GetLocalList { arr: *a as u32, idx: *b as u32 },
+            OpCode::GetLocalListOffset(a, b, d) => FastOp::GetLocalListOff { arr: *a as u32, idx: *b as u32, delta: *d },
+            OpCode::SetLocalListOffset(a, b, d) => FastOp::SetLocalListOff { arr: *a as u32, idx: *b as u32, delta: *d },
+            OpCode::SetIndex => FastOp::SetIndex,
+            OpCode::Add => FastOp::BinOp(FastBinOp::Add),
+            OpCode::Sub => FastOp::BinOp(FastBinOp::Sub),
+            OpCode::Mul => FastOp::BinOp(FastBinOp::Mul),
+            OpCode::Div => FastOp::BinOp(FastBinOp::Div),
+            OpCode::Mod => FastOp::BinOp(FastBinOp::Mod),
+            OpCode::Eq => FastOp::BinOp(FastBinOp::Eq),
+            OpCode::Neq => FastOp::BinOp(FastBinOp::Neq),
+            OpCode::Lt => FastOp::BinOp(FastBinOp::Lt),
+            OpCode::Gt => FastOp::BinOp(FastBinOp::Gt),
+            OpCode::Lte => FastOp::BinOp(FastBinOp::Lte),
+            OpCode::Gte => FastOp::BinOp(FastBinOp::Gte),
+            OpCode::And => FastOp::And,
+            OpCode::Or => FastOp::Or,
+            OpCode::Not => FastOp::Not,
+            OpCode::Neg => FastOp::Neg,
+            OpCode::Jump(tgt) => FastOp::Jump(*tgt as u32),
+            OpCode::JumpIfFalse(tgt) => FastOp::JumpIfFalse(*tgt as u32),
+            OpCode::CmpLocalJumpFalse { a_slot, b_slot, cmp, target } => FastOp::CmpLLJumpF {
+                a: *a_slot as u32, b: *b_slot as u32, cmp: *cmp, target: *target as u32,
+            },
+            OpCode::Call1 => FastOp::Call1,
+            OpCode::Pop => FastOp::Pop,
+            _ => FastOp::Orig(i as u32),
+        };
+        ops.push(fop);
+        orig_ips.push(i);
+        i += 1;
+    }
+    orig_to_fast[n] = ops.len();
+
+    // Patch all jump targets from orig_ip -> fast_ip
+    for fop in &mut ops {
+        match fop {
+            FastOp::Jump(tgt) | FastOp::JumpIfFalse(tgt)
+            | FastOp::CmpLIJumpF { target: tgt, .. } | FastOp::CmpLLJumpF { target: tgt, .. } => {
+                let mapped = orig_to_fast[*tgt as usize];
+                if mapped == usize::MAX { return None; }
+                *tgt = mapped as u32;
+            }
+            _ => {}
+        }
+    }
+
+    Some(Rc::new(FastChunk { ops, orig_ips, orig_to_fast, var_ic: RefCell::new(Vec::new()) }))
+}
+
+#[inline(always)]
+fn eval_fast_bin_int(x: i64, y: i64, op: FastBinOp) -> Result<Value, SpadeError> {
+    Ok(match op {
+        FastBinOp::Add => Value::Int(x.checked_add(y).ok_or_else(|| SpadeError::runtime("Integer overflow in '+'"))?),
+        FastBinOp::Sub => Value::Int(x.checked_sub(y).ok_or_else(|| SpadeError::runtime("Integer overflow in '-'"))?),
+        FastBinOp::Mul => Value::Int(x.checked_mul(y).ok_or_else(|| SpadeError::runtime("Integer overflow in '*'"))?),
+        FastBinOp::Div => {
+            if y == 0 { return Err(SpadeError::runtime("Division by zero")); }
+            Value::Int(x.checked_div(y).ok_or_else(|| SpadeError::runtime("Integer overflow in '/'"))?)
+        }
+        FastBinOp::Mod => {
+            if y == 0 { return Err(SpadeError::runtime("Modulo by zero")); }
+            Value::Int(x.checked_rem(y).ok_or_else(|| SpadeError::runtime("Integer overflow in '%'"))?)
+        }
+        FastBinOp::Eq => Value::Bool(x == y),
+        FastBinOp::Neq => Value::Bool(x != y),
+        FastBinOp::Lt => Value::Bool(x < y),
+        FastBinOp::Gt => Value::Bool(x > y),
+        FastBinOp::Lte => Value::Bool(x <= y),
+        FastBinOp::Gte => Value::Bool(x >= y),
+    })
+}
+
+#[inline(always)]
+fn eval_cmp_vals(a: &Value, b: &Value, cmp: CmpKind) -> Result<bool, SpadeError> {
+    Ok(match (a, b) {
+        (Value::Int(x), Value::Int(y)) => match cmp {
+            CmpKind::Lt => x < y, CmpKind::Gt => x > y,
+            CmpKind::Lte => x <= y, CmpKind::Gte => x >= y,
+            CmpKind::Eq => x == y, CmpKind::Neq => x != y,
+        },
+        (Value::Float(x), Value::Float(y)) => match cmp {
+            CmpKind::Lt => x < y, CmpKind::Gt => x > y,
+            CmpKind::Lte => x <= y, CmpKind::Gte => x >= y,
+            CmpKind::Eq => x == y, CmpKind::Neq => x != y,
+        },
+        (Value::Int(x), Value::Float(y)) => {
+            let xf = *x as f64;
+            match cmp { CmpKind::Lt => xf < *y, CmpKind::Gt => xf > *y, CmpKind::Lte => xf <= *y, CmpKind::Gte => xf >= *y, CmpKind::Eq => xf == *y, CmpKind::Neq => xf != *y }
+        }
+        (Value::Float(x), Value::Int(y)) => {
+            let yf = *y as f64;
+            match cmp { CmpKind::Lt => *x < yf, CmpKind::Gt => *x > yf, CmpKind::Lte => *x <= yf, CmpKind::Gte => *x >= yf, CmpKind::Eq => *x == yf, CmpKind::Neq => *x != yf }
+        }
+        _ => match cmp {
+            CmpKind::Eq => a.spade_eq(b),
+            CmpKind::Neq => !a.spade_eq(b),
+            _ => return Err(SpadeError::runtime(format!("Cannot compare {} and {}", a.type_name(), b.type_name()))),
+        },
+    })
+}
 
 pub struct Vm<'a, H: HostIo> {
     module: Arc<CompiledModule>, host: HostRef<'a, H>, stack: Vec<Value>, local_stack: Vec<VarSlot>,
@@ -632,6 +1489,25 @@ pub struct Vm<'a, H: HostIo> {
     api_namespaces: HashMap<String, Rc<RefCell<NamespaceData>>>,
     api_state: Arc<Mutex<ApiServerState>>,
     pending_block_ev: Option<usize>,
+    has_api_vars: bool,
+    profile: VmProfile,
+    fast_chunks: HashMap<usize, Option<Rc<FastChunk>>>,
+}
+
+fn count_chunk_locals(chunk: &Chunk) -> usize {
+    let mut max_s = 0usize;
+    let mut bump = |s: usize| { if s + 1 > max_s { max_s = s + 1; } };
+    for op in &chunk.code {
+        match op {
+            OpCode::LoadLocal(s) | OpCode::DeclareLocal { slot: s, .. }
+            | OpCode::StoreLocal(s) | OpCode::LockLocal(s) | OpCode::IncLocal(s, _) => bump(*s),
+            OpCode::GetLocalList(a, b) | OpCode::GetLocalListOffset(a, b, _)
+            | OpCode::SetLocalListOffset(a, b, _) => { bump(*a); bump(*b); }
+            OpCode::CmpLocalJumpFalse { a_slot, b_slot, .. } => { bump(*a_slot); bump(*b_slot); }
+            _ => {}
+        }
+    }
+    max_s
 }
 
 impl<'a, H: HostIo> Vm<'a, H> {
@@ -644,6 +1520,7 @@ impl<'a, H: HostIo> Vm<'a, H> {
     }
 
     pub fn host_mut(&mut self) -> &mut H { self.host.get_mut() }
+    pub fn set_profile_load_ns(&mut self, ns: u64) { self.profile.load_ns = ns; }
 
     pub fn init_program(&mut self) -> Result<(), SpadeError> { self.run() }
 
@@ -700,15 +1577,29 @@ impl<'a, H: HostIo> Vm<'a, H> {
                 stop_flag: Arc::new(AtomicBool::new(false)), bound_port: 0,
             })),
             pending_block_ev: None,
+            has_api_vars: false,
+            profile: VmProfile::new({
+                #[cfg(not(target_arch = "wasm32"))]
+                { std::env::var_os("SPADE_PROFILE").is_some() }
+                #[cfg(target_arch = "wasm32")]
+                { false }
+            }),
+            fast_chunks: HashMap::new(),
         }
     }
 
     fn record_output(&mut self, text: &str) {
+        if self.profile.enabled && text.starts_with("SS_METRIC|") {
+            let mname = text.split('|').nth(1).unwrap_or("?");
+            self.profile.finish_section(mname, &self.module);
+        }
         self.host.get_mut().write_line(text);
         for line in text.split('\n') { self.terminal_lines.push(line.to_string()); }
     }
 
     fn collect_gc(&mut self) -> usize {
+        #[cfg(not(target_arch = "wasm32"))]
+        let gc_t0 = if self.profile.enabled { Some(Instant::now()) } else { None };
         self.gc.lists.retain(|w| w.strong_count() > 0);
         self.gc.dics.retain(|w| w.strong_count() > 0);
         self.gc.objects.retain(|w| w.strong_count() > 0);
@@ -755,6 +1646,10 @@ impl<'a, H: HostIo> Vm<'a, H> {
         let live = self.gc.lists.len() + self.gc.dics.len() + self.gc.objects.len() + self.gc.namespaces.len();
         self.gc.alloc_since_gc = 0;
         self.gc.threshold = (live.saturating_mul(2)).max(4096);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(t0) = gc_t0 {
+            self.profile.record_gc(broken, t0.elapsed().as_nanos() as u64);
+        }
         broken
     }
 
@@ -769,17 +1664,25 @@ impl<'a, H: HostIo> Vm<'a, H> {
 
     pub fn run(&mut self) -> Result<(), SpadeError> {
         let top_chunk = Arc::clone(&self.module.top_level);
+        let top_locals = count_chunk_locals(&top_chunk);
+        self.local_stack.clear();
+        if top_locals > 0 {
+            self.local_stack.resize(top_locals, VarSlot { value: Value::Null, locked: false, visibility: Visibility::Private, forced_type: None });
+        }
         let root_scope = self.take_scope(None);
-        self.frames.push(CallFrame { chunk: top_chunk, ip: 0, local_base: 0, local_len: 0, scopes: vec![root_scope], fn_label: None, return_to_caller: false });
+        self.profile.start_run();
+        self.frames.push(CallFrame { chunk: top_chunk, ip: 0, local_base: 0, local_len: top_locals, scopes: vec![root_scope], fn_label: None, return_to_caller: false, var_cache: vec![usize::MAX; self.module.top_level.code.len()], fn_idx: None });
         let res = self.execute_loop();
         if res.is_ok() && let Some(entry_idx) = self.module.entry_func {
             self.invoke_function(entry_idx, Vec::new(), Vec::new())?;
             let r2 = self.execute_loop();
             let _ = self.stack.pop();
             self.cleanup_background();
+            if self.profile.enabled { self.profile.emit_report(&self.module); }
             return r2;
         }
         self.cleanup_background();
+        if self.profile.enabled { self.profile.emit_report(&self.module); }
         res
     }
 
@@ -794,7 +1697,497 @@ impl<'a, H: HostIo> Vm<'a, H> {
 
     fn execute_loop(&mut self) -> Result<(), SpadeError> { self.run_until_depth(0) }
 
+    #[inline(never)]
+    fn get_fast_chunk(&mut self, chunk: &Arc<Chunk>) -> Option<Rc<FastChunk>> {
+        let key = Arc::as_ptr(chunk) as usize;
+        if let Some(cached) = self.fast_chunks.get(&key) {
+            return cached.clone();
+        }
+        let fc = lower_fast_chunk(chunk);
+        self.fast_chunks.insert(key, fc.clone());
+        fc
+    }
+
+    fn exec_fast_bin_fallback(&mut self, a: Value, b: Value, op: FastBinOp) -> Result<(), SpadeError> {
+        match op {
+            FastBinOp::Add => self.binary_add_vals(a, b),
+            FastBinOp::Sub => self.binary_num_vals(a, b, i64::checked_sub, |x, y| x - y),
+            FastBinOp::Mul => match (a, b) {
+                (Value::Str(s), Value::Int(n)) | (Value::Int(n), Value::Str(s)) => {
+                    self.stack.push(Value::Str(Rc::new(s.repeat(n.max(0) as usize)))); Ok(())
+                }
+                (x, y) => self.binary_num_vals(x, y, i64::checked_mul, |u, v| u * v),
+            },
+            FastBinOp::Div => { self.stack.push(a); self.stack.push(b); self.binary_div() }
+            FastBinOp::Mod => { self.stack.push(a); self.stack.push(b); self.binary_mod() }
+            FastBinOp::Eq => { self.stack.push(Value::Bool(a.spade_eq(&b))); Ok(()) }
+            FastBinOp::Neq => { self.stack.push(Value::Bool(!a.spade_eq(&b))); Ok(()) }
+            FastBinOp::Lt => self.binary_cmp_vals(a, b, |x, y| x < y, |x, y| x < y),
+            FastBinOp::Gt => self.binary_cmp_vals(a, b, |x, y| x > y, |x, y| x > y),
+            FastBinOp::Lte => self.binary_cmp_vals(a, b, |x, y| x <= y, |x, y| x <= y),
+            FastBinOp::Gte => self.binary_cmp_vals(a, b, |x, y| x >= y, |x, y| x >= y),
+        }
+    }
+
+    #[inline(always)]
+    fn run_fast_chunk_loop<const PROFILED: bool>(
+        &mut self,
+        fc: &FastChunk,
+        chunk: &Arc<Chunk>,
+        ip: &mut usize,
+        frame_idx: usize,
+        lbase: usize,
+        llen: usize,
+        code_len: usize,
+        fn_id: usize,
+    ) -> Result<(), SpadeError> {
+        let code = &chunk.code;
+        let fops = &fc.ops;
+        let flen = fops.len();
+        let mut fip = fc.orig_to_fast.get(*ip).copied().unwrap_or(usize::MAX);
+        if fip == usize::MAX {
+            return Ok(());
+        }
+        loop {
+            if fip >= flen {
+                *ip = code_len;
+                self.frames[frame_idx].ip = code_len;
+                return Ok(());
+            }
+            let fop = fops[fip];
+            let cur_fip = fip;
+            fip += 1;
+            let (p_bucket, p_is_list, p_sample, p_line) = if PROFILED {
+                let (b, il) = fast_op_bucket(fop);
+                let ds = (self.profile.total_ops & PROF_SAMPLE_MASK) == 0;
+                let ln = if ds {
+                    chunk.source_map.get(fc.orig_ips[cur_fip]).map(|sp| sp.line).unwrap_or(0)
+                } else {
+                    0
+                };
+                (b, il, ds, ln)
+            } else {
+                (0, false, false, 0)
+            };
+            #[cfg(not(target_arch = "wasm32"))]
+            let p_t0 = if PROFILED && p_sample { Some(Instant::now()) } else { None };
+            let mut is_orig = false;
+            match fop {
+                FastOp::PushInt(v) => self.stack.push(Value::Int(v)),
+                FastOp::PushFloat(v) => self.stack.push(Value::Float(v)),
+                FastOp::PushBool(v) => self.stack.push(Value::Bool(v)),
+                FastOp::PushNull => self.stack.push(Value::Null),
+                FastOp::LoadVar(oip_u) => {
+                    let oip = oip_u as usize;
+                    let name = match &code[oip] {
+                        OpCode::LoadVar(n) => n,
+                        _ => unreachable!(),
+                    };
+                    let can_cache_global = self.public_vars.is_empty()
+                        && self.global_vars.is_empty()
+                        && self.labels.len() == 1
+                        && self.api_namespaces.is_empty();
+                    let mut hit_val: Option<Value> = None;
+                    if can_cache_global {
+                        let cached = fc.var_ic.borrow().get(oip).cloned().unwrap_or(VarIc::None);
+                        match cached {
+                            VarIc::Func(fi) => {
+                                if !self.frames.iter().any(|f| f.scopes.iter().any(|s| !s.vars.is_empty() && s.vars.iter().any(|(k, _)| k == name))) {
+                                    hit_val = Some(Value::Function(fi));
+                                }
+                            }
+                            VarIc::Builtin(kind) => {
+                                if !self.frames.iter().any(|f| f.scopes.iter().any(|s| !s.vars.is_empty() && s.vars.iter().any(|(k, _)| k == name))) {
+                                    hit_val = Some(Value::Builtin(kind));
+                                }
+                            }
+                            VarIc::None => {}
+                        }
+                    }
+                    if let Some(v) = hit_val {
+                        if PROFILED { self.profile.record_var(name, true); }
+                        self.stack.push(v);
+                    } else {
+                        is_orig = true;
+                        *ip = oip + 1;
+                        let done = self.step_one(&code[oip], chunk, ip, frame_idx, lbase, llen, code_len)?;
+                        if can_cache_global && !done
+                            && let Some(top) = self.stack.last()
+                            && !self.frames.iter().any(|f| f.scopes.iter().any(|s| !s.vars.is_empty() && s.vars.iter().any(|(k, _)| k == name)))
+                        {
+                            let entry = match top {
+                                Value::Function(fi) => VarIc::Func(*fi),
+                                Value::Builtin(kind) => VarIc::Builtin(kind.clone()),
+                                _ => VarIc::None,
+                            };
+                            if !matches!(entry, VarIc::None) {
+                                let mut ic = fc.var_ic.borrow_mut();
+                                if ic.len() <= oip { ic.resize(code_len, VarIc::None); }
+                                ic[oip] = entry;
+                            }
+                        }
+                        if PROFILED {
+                            #[cfg(not(target_arch = "wasm32"))]
+                            let dt_adj = p_t0.map(|s| (s.elapsed().as_nanos() as u64).saturating_sub(self.profile.clock_overhead_ns)).unwrap_or(0);
+                            #[cfg(target_arch = "wasm32")]
+                            let dt_adj = 0u64;
+                            self.profile.record_orig_op(fn_id, 1, false, p_sample, p_line, dt_adj);
+                        }
+                        if done { return Ok(()); }
+                        let mapped = fc.orig_to_fast.get(*ip).copied().unwrap_or(usize::MAX);
+                        if mapped != usize::MAX { fip = mapped; }
+                    }
+                }
+                FastOp::LoadLocal(s) => {
+                    let val = self.local_stack[lbase + s as usize].value.clone();
+                    self.stack.push(val);
+                }
+                FastOp::StoreLocal(s) => {
+                    let val = self.pop_val()?;
+                    assign_slot("<local>", &mut self.local_stack[lbase + s as usize], val)?;
+                }
+                FastOp::IncLocal { slot, delta } => {
+                    let st = &mut self.local_stack[lbase + slot as usize];
+                    if !st.locked && (st.forced_type.is_none() || st.forced_type == Some(ValueType::Int))
+                        && let Value::Int(v) = st.value
+                    {
+                        st.value = Value::Int(v.checked_add(delta).ok_or_else(|| SpadeError::runtime("Integer overflow"))?);
+                    } else {
+                        let cur = st.value.clone();
+                        self.binary_add_vals(cur, Value::Int(delta))?;
+                        let nv = self.pop_val()?;
+                        assign_slot("<local>", &mut self.local_stack[lbase + slot as usize], nv)?;
+                    }
+                }
+                FastOp::GetLocalList { arr, idx } => {
+                    let fb = {
+                        let a = &self.local_stack[lbase + arr as usize].value;
+                        let b = &self.local_stack[lbase + idx as usize].value;
+                        if let (Value::List(list), Value::Int(ix)) = (a, b) {
+                            let val = list.borrow().get_checked(*ix)?;
+                            self.stack.push(val);
+                            None
+                        } else { Some((a.clone(), b.clone())) }
+                    };
+                    if let Some((callee, arg0)) = fb {
+                        let oip = fc.orig_ips[cur_fip] + 1;
+                        *ip = oip; self.frames[frame_idx].ip = oip;
+                        if PROFILED {
+                            #[cfg(not(target_arch = "wasm32"))]
+                            let dt_adj = p_t0.map(|s| (s.elapsed().as_nanos() as u64).saturating_sub(self.profile.clock_overhead_ns)).unwrap_or(0);
+                            #[cfg(target_arch = "wasm32")]
+                            let dt_adj = 0u64;
+                            self.profile.record_fast_op(fn_id, p_bucket, p_is_list, p_sample, p_line, dt_adj);
+                        }
+                        match callee {
+                            Value::Function(fi) => { self.invoke_fn_slice(fi, &[arg0])?; return Ok(()); }
+                            other => { self.invoke_value(other, vec![arg0], Vec::new())?; if self.frames.len() != frame_idx + 1 { return Ok(()); } }
+                        }
+                        continue;
+                    }
+                }
+                FastOp::GetLocalListOff { arr, idx, delta } => {
+                    let fb = {
+                        let a = &self.local_stack[lbase + arr as usize].value;
+                        let b = &self.local_stack[lbase + idx as usize].value;
+                        if let (Value::List(list), Value::Int(bi)) = (a, b) {
+                            let ix = bi.checked_add(delta).ok_or_else(|| SpadeError::runtime("Integer overflow"))?;
+                            let val = list.borrow().get_checked(ix)?;
+                            self.stack.push(val);
+                            None
+                        } else { Some((a.clone(), b.clone())) }
+                    };
+                    if let Some((callee, bval)) = fb {
+                        self.binary_add_vals(bval, Value::Int(delta))?;
+                        let arg0 = self.pop_val()?;
+                        let oip = fc.orig_ips[cur_fip] + 1;
+                        *ip = oip; self.frames[frame_idx].ip = oip;
+                        if PROFILED {
+                            #[cfg(not(target_arch = "wasm32"))]
+                            let dt_adj = p_t0.map(|s| (s.elapsed().as_nanos() as u64).saturating_sub(self.profile.clock_overhead_ns)).unwrap_or(0);
+                            #[cfg(target_arch = "wasm32")]
+                            let dt_adj = 0u64;
+                            self.profile.record_fast_op(fn_id, p_bucket, p_is_list, p_sample, p_line, dt_adj);
+                        }
+                        match callee {
+                            Value::Function(fi) => { self.invoke_fn_slice(fi, &[arg0])?; return Ok(()); }
+                            other => { self.invoke_value(other, vec![arg0], Vec::new())?; if self.frames.len() != frame_idx + 1 { return Ok(()); } }
+                        }
+                        continue;
+                    }
+                }
+                FastOp::SetLocalListOff { arr, idx, delta } => {
+                    let val = self.pop_val()?;
+                    let a = &self.local_stack[lbase + arr as usize].value;
+                    let b = &self.local_stack[lbase + idx as usize].value;
+                    match (a, b) {
+                        (Value::List(list), Value::Int(bi)) => {
+                            let ix = bi.checked_add(delta).ok_or_else(|| SpadeError::runtime("Integer overflow"))?;
+                            list.borrow_mut().set_checked(ix, val)?;
+                        }
+                        _ => {
+                            let oip = fc.orig_ips[cur_fip];
+                            *ip = oip + 1;
+                            self.stack.push(val);
+                            let done = self.step_one(&code[oip], chunk, ip, frame_idx, lbase, llen, code_len)?;
+                            if PROFILED {
+                                #[cfg(not(target_arch = "wasm32"))]
+                                let dt_adj = p_t0.map(|s| (s.elapsed().as_nanos() as u64).saturating_sub(self.profile.clock_overhead_ns)).unwrap_or(0);
+                                #[cfg(target_arch = "wasm32")]
+                                let dt_adj = 0u64;
+                                self.profile.record_fast_op(fn_id, p_bucket, p_is_list, p_sample, p_line, dt_adj);
+                            }
+                            if done { return Ok(()); }
+                            continue;
+                        }
+                    }
+                }
+                FastOp::BinLI { slot, op, imm } => {
+                    if let Value::Int(x) = self.local_stack[lbase + slot as usize].value {
+                        self.stack.push(eval_fast_bin_int(x, imm, op)?);
+                    } else {
+                        let a = self.local_stack[lbase + slot as usize].value.clone();
+                        self.exec_fast_bin_fallback(a, Value::Int(imm), op)?;
+                    }
+                }
+                FastOp::BinLL { a, b, op } => {
+                    let va = &self.local_stack[lbase + a as usize].value;
+                    let vb = &self.local_stack[lbase + b as usize].value;
+                    match (va, vb) {
+                        (Value::Int(x), Value::Int(y)) => self.stack.push(eval_fast_bin_int(*x, *y, op)?),
+                        (Value::Float(x), Value::Float(y)) => {
+                            let r = match op {
+                                FastBinOp::Add => Value::Float(x + y),
+                                FastBinOp::Sub => Value::Float(x - y),
+                                FastBinOp::Mul => Value::Float(x * y),
+                                FastBinOp::Div => Value::Float(x / y),
+                                FastBinOp::Mod => Value::Float(x % y),
+                                FastBinOp::Eq => Value::Bool(x == y),
+                                FastBinOp::Neq => Value::Bool(x != y),
+                                FastBinOp::Lt => Value::Bool(x < y),
+                                FastBinOp::Gt => Value::Bool(x > y),
+                                FastBinOp::Lte => Value::Bool(x <= y),
+                                FastBinOp::Gte => Value::Bool(x >= y),
+                            };
+                            self.stack.push(r);
+                        }
+                        _ => {
+                            let ca = va.clone(); let cb = vb.clone();
+                            self.exec_fast_bin_fallback(ca, cb, op)?;
+                        }
+                    }
+                }
+                FastOp::BinLIStore { dst, slot, op, imm } => {
+                    let val = if let Value::Int(x) = self.local_stack[lbase + slot as usize].value {
+                        eval_fast_bin_int(x, imm, op)?
+                    } else {
+                        let a = self.local_stack[lbase + slot as usize].value.clone();
+                        self.exec_fast_bin_fallback(a, Value::Int(imm), op)?;
+                        self.pop_val()?
+                    };
+                    assign_slot("<local>", &mut self.local_stack[lbase + dst as usize], val)?;
+                }
+                FastOp::BinLLStore { dst, a, b, op } => {
+                    let va = &self.local_stack[lbase + a as usize].value;
+                    let vb = &self.local_stack[lbase + b as usize].value;
+                    let val = match (va, vb) {
+                        (Value::Int(x), Value::Int(y)) => eval_fast_bin_int(*x, *y, op)?,
+                        (Value::Float(x), Value::Float(y)) => match op {
+                            FastBinOp::Add => Value::Float(x + y),
+                            FastBinOp::Sub => Value::Float(x - y),
+                            FastBinOp::Mul => Value::Float(x * y),
+                            FastBinOp::Div => Value::Float(x / y),
+                            FastBinOp::Mod => Value::Float(x % y),
+                            FastBinOp::Eq => Value::Bool(x == y),
+                            FastBinOp::Neq => Value::Bool(x != y),
+                            FastBinOp::Lt => Value::Bool(x < y),
+                            FastBinOp::Gt => Value::Bool(x > y),
+                            FastBinOp::Lte => Value::Bool(x <= y),
+                            FastBinOp::Gte => Value::Bool(x >= y),
+                        },
+                        _ => {
+                            let ca = va.clone(); let cb = vb.clone();
+                            self.exec_fast_bin_fallback(ca, cb, op)?;
+                            self.pop_val()?
+                        }
+                    };
+                    assign_slot("<local>", &mut self.local_stack[lbase + dst as usize], val)?;
+                }
+                FastOp::CmpLIJumpF { slot, cmp, target, imm } => {
+                    let a = &self.local_stack[lbase + slot as usize].value;
+                    let cond = if let Value::Int(x) = a {
+                        match cmp {
+                            CmpKind::Lt => *x < imm, CmpKind::Gt => *x > imm,
+                            CmpKind::Lte => *x <= imm, CmpKind::Gte => *x >= imm,
+                            CmpKind::Eq => *x == imm, CmpKind::Neq => *x != imm,
+                        }
+                    } else {
+                        eval_cmp_vals(a, &Value::Int(imm), cmp)?
+                    };
+                    if !cond { fip = target as usize; }
+                }
+                FastOp::CmpLLJumpF { a, b, cmp, target } => {
+                    let va = &self.local_stack[lbase + a as usize].value;
+                    let vb = &self.local_stack[lbase + b as usize].value;
+                    if !eval_cmp_vals(va, vb, cmp)? { fip = target as usize; }
+                }
+                FastOp::Jump(tgt) => { fip = tgt as usize; }
+                FastOp::JumpIfFalse(tgt) => {
+                    let cond = self.pop_val()?;
+                    let truthy = match &cond { Value::Bool(b) => *b, Value::Int(i) => *i != 0, _ => cond.is_truthy() };
+                    if !truthy { fip = tgt as usize; }
+                }
+                FastOp::SetIndex => {
+                    let val = self.pop_val()?; let idx = self.pop_val()?; let obj = self.pop_val()?;
+                    match (obj, idx) {
+                        (Value::List(list), Value::Int(i)) => {
+                            list.borrow_mut().set_checked(i, val)?;
+                        }
+                        (Value::Dic(dic), key) => {
+                            let ks = key.to_spade_string(); let mut d = dic.borrow_mut();
+                            if let Some((_, ex)) = d.iter_mut().find(|(k, _)| k == &ks) { *ex = val; } else { d.push((ks, val)); }
+                        }
+                        (other, _) => return Err(SpadeError::runtime(format!("Cannot index-assign into {}", other.type_name()))),
+                    }
+                }
+                FastOp::BinOp(bop) => {
+                    let slen = self.stack.len();
+                    if slen < 2 { return Err(SpadeError::runtime("VM stack underflow")); }
+                    match (&self.stack[slen - 2], &self.stack[slen - 1]) {
+                        (Value::Int(x), Value::Int(y)) => {
+                            let r = eval_fast_bin_int(*x, *y, bop)?;
+                            self.stack[slen - 2] = r;
+                            self.stack.pop();
+                        }
+                        (Value::Float(x), Value::Float(y)) => {
+                            let r = match bop {
+                                FastBinOp::Add => Value::Float(x + y),
+                                FastBinOp::Sub => Value::Float(x - y),
+                                FastBinOp::Mul => Value::Float(x * y),
+                                FastBinOp::Div => Value::Float(x / y),
+                                FastBinOp::Mod => Value::Float(x % y),
+                                FastBinOp::Eq => Value::Bool(x == y),
+                                FastBinOp::Neq => Value::Bool(x != y),
+                                FastBinOp::Lt => Value::Bool(x < y),
+                                FastBinOp::Gt => Value::Bool(x > y),
+                                FastBinOp::Lte => Value::Bool(x <= y),
+                                FastBinOp::Gte => Value::Bool(x >= y),
+                            };
+                            self.stack[slen - 2] = r;
+                            self.stack.pop();
+                        }
+                        _ => {
+                            let b = self.stack.pop().unwrap();
+                            let a = self.stack.pop().unwrap();
+                            self.exec_fast_bin_fallback(a, b, bop)?;
+                        }
+                    }
+                }
+                FastOp::And => {
+                    let slen = self.stack.len();
+                    if slen < 2 { return Err(SpadeError::runtime("VM stack underflow")); }
+                    let r = match (&self.stack[slen - 2], &self.stack[slen - 1]) {
+                        (Value::Bool(x), Value::Bool(y)) => *x && *y,
+                        (a, b) => a.is_truthy() && b.is_truthy(),
+                    };
+                    self.stack[slen - 2] = Value::Bool(r);
+                    self.stack.pop();
+                }
+                FastOp::Or => {
+                    let slen = self.stack.len();
+                    if slen < 2 { return Err(SpadeError::runtime("VM stack underflow")); }
+                    let r = match (&self.stack[slen - 2], &self.stack[slen - 1]) {
+                        (Value::Bool(x), Value::Bool(y)) => *x || *y,
+                        (a, b) => a.is_truthy() || b.is_truthy(),
+                    };
+                    self.stack[slen - 2] = Value::Bool(r);
+                    self.stack.pop();
+                }
+                FastOp::Not => {
+                    let Some(top) = self.stack.last_mut() else { return Err(SpadeError::runtime("VM stack underflow")); };
+                    let r = match &*top { Value::Bool(b) => !*b, o => !o.is_truthy() };
+                    *top = Value::Bool(r);
+                }
+                FastOp::Neg => {
+                    let Some(top) = self.stack.last_mut() else { return Err(SpadeError::runtime("VM stack underflow")); };
+                    match top {
+                        Value::Int(i) => *top = Value::Int(i.checked_neg().ok_or_else(|| SpadeError::runtime("Integer overflow in unary '-'"))?),
+                        Value::Float(f) => *top = Value::Float(-*f),
+                        o => return Err(SpadeError::runtime(format!("Cannot negate {}", o.type_name()))),
+                    }
+                }
+                FastOp::Call1 => {
+                    let a0 = self.pop_val()?;
+                    let callee = self.pop_val()?;
+                    match (callee, a0) {
+                        (Value::List(list), Value::Int(idx)) => {
+                            let val = list.borrow().get_checked(idx)?;
+                            self.stack.push(val);
+                            if PROFILED { self.profile.list_ops += 1; }
+                        }
+                        (Value::Function(fi), arg0) => {
+                            let oip = fc.orig_ips[cur_fip] + 1;
+                            *ip = oip; self.frames[frame_idx].ip = oip;
+                            if PROFILED {
+                                #[cfg(not(target_arch = "wasm32"))]
+                                let dt_adj = p_t0.map(|s| (s.elapsed().as_nanos() as u64).saturating_sub(self.profile.clock_overhead_ns)).unwrap_or(0);
+                                #[cfg(target_arch = "wasm32")]
+                                let dt_adj = 0u64;
+                                self.profile.record_fast_op(fn_id, p_bucket, p_is_list, p_sample, p_line, dt_adj);
+                            }
+                            self.invoke_fn_slice(fi, &[arg0])?;
+                            return Ok(());
+                        }
+                        (other, arg0) => {
+                            let oip = fc.orig_ips[cur_fip] + 1;
+                            *ip = oip; self.frames[frame_idx].ip = oip;
+                            if PROFILED {
+                                #[cfg(not(target_arch = "wasm32"))]
+                                let dt_adj = p_t0.map(|s| (s.elapsed().as_nanos() as u64).saturating_sub(self.profile.clock_overhead_ns)).unwrap_or(0);
+                                #[cfg(target_arch = "wasm32")]
+                                let dt_adj = 0u64;
+                                self.profile.record_fast_op(fn_id, p_bucket, p_is_list, p_sample, p_line, dt_adj);
+                            }
+                            self.invoke_value(other, vec![arg0], Vec::new())?;
+                            if self.frames.len() != frame_idx + 1 { return Ok(()); }
+                            continue;
+                        }
+                    }
+                }
+                FastOp::Pop => { self.stack.pop(); }
+                FastOp::Orig(oip_u) => {
+                    is_orig = true;
+                    let oip = oip_u as usize;
+                    *ip = oip + 1;
+                    if PROFILED {
+                        let op = &code[oip];
+                        let (ob, is_cold, _) = profile_classify(op);
+                        let done = self.step_one(op, chunk, ip, frame_idx, lbase, llen, code_len)?;
+                        #[cfg(not(target_arch = "wasm32"))]
+                        let dt_adj = p_t0.map(|s| (s.elapsed().as_nanos() as u64).saturating_sub(self.profile.clock_overhead_ns)).unwrap_or(0);
+                        #[cfg(target_arch = "wasm32")]
+                        let dt_adj = 0u64;
+                        self.profile.record_orig_op(fn_id, ob, is_cold, p_sample, p_line, dt_adj);
+                        if done { return Ok(()); }
+                    } else if self.step_one(&code[oip], chunk, ip, frame_idx, lbase, llen, code_len)? {
+                        return Ok(());
+                    }
+                    let mapped = fc.orig_to_fast.get(*ip).copied().unwrap_or(usize::MAX);
+                    if mapped != usize::MAX { fip = mapped; }
+                }
+            }
+            if PROFILED && !is_orig {
+                #[cfg(not(target_arch = "wasm32"))]
+                let dt_adj = p_t0.map(|s| (s.elapsed().as_nanos() as u64).saturating_sub(self.profile.clock_overhead_ns)).unwrap_or(0);
+                #[cfg(target_arch = "wasm32")]
+                let dt_adj = 0u64;
+                self.profile.record_fast_op(fn_id, p_bucket, p_is_list, p_sample, p_line, dt_adj);
+            }
+        }
+    }
+
     fn run_until_depth(&mut self, min_depth: usize) -> Result<(), SpadeError> {
+        let saved_sub = self.profile.slice_sub_ns;
         while self.frames.len() > min_depth {
             let frame_idx = self.frames.len() - 1;
             let chunk = Arc::clone(&self.frames[frame_idx].chunk);
@@ -803,289 +2196,84 @@ impl<'a, H: HostIo> Vm<'a, H> {
             let mut ip = self.frames[frame_idx].ip;
             let lbase = self.frames[frame_idx].local_base;
             let llen = self.frames[frame_idx].local_len;
+            let fn_id = self.frames[frame_idx].fn_idx.map(|i| i + 1).unwrap_or(0);
+
+            let opt_fc = self.get_fast_chunk(&chunk);
+            let is_profiled = self.profile.enabled;
+            #[cfg(not(target_arch = "wasm32"))]
+            let slice_t0 = if is_profiled {
+                let now = Instant::now();
+                self.profile.active_slice_t0 = Some(now);
+                self.profile.active_slice_fid = fn_id;
+                Some(now)
+            } else {
+                None
+            };
+            if is_profiled {
+                self.profile.slice_sub_ns = 0;
+            }
 
             let loop_res: Result<(), SpadeError> = (|| {
-                loop {
-                    if ip >= code_len {
-                        self.frames[frame_idx].ip = ip;
+                if let Some(fc) = opt_fc {
+                    if is_profiled {
+                        self.run_fast_chunk_loop::<true>(&fc, &chunk, &mut ip, frame_idx, lbase, llen, code_len, fn_id)?;
+                    } else {
+                        self.run_fast_chunk_loop::<false>(&fc, &chunk, &mut ip, frame_idx, lbase, llen, code_len, fn_id)?;
+                    }
+                    if self.frames.len() != frame_idx + 1 || ip >= code_len {
                         return Ok(());
                     }
-                    let op = &code[ip];
-                    ip += 1;
-                    match op {
-                        OpCode::LoadConst(idx) => {
-                            let c = chunk.constants.get(*idx).ok_or_else(|| SpadeError::runtime("Constant OOB"))?;
-                            let val = match c {
-                                Constant::Int(v) => Value::Int(*v), Constant::Float(v) => Value::Float(*v),
-                                Constant::Str(s) => Value::Str(Rc::new(s.clone())), Constant::Bool(b) => Value::Bool(*b),
-                                Constant::Null => Value::Null, Constant::Raw(r) => Value::Raw(Rc::new(r.clone())),
-                                Constant::FuncRef(i) => Value::Function(*i), Constant::ClassRef(i) => Value::Class(*i),
-                                Constant::EventRef(i) => Value::Event(*i), Constant::SetRef(i) => Value::Set(*i),
-                            };
-                            self.stack.push(val);
-                        }
-                        OpCode::LoadLocal(slot) => {
-                            if *slot >= llen { return Err(SpadeError::runtime("Local slot OOB")); }
-                            let val = self.local_stack[lbase + *slot].value.clone();
-                            self.stack.push(val);
-                        }
-                        OpCode::DeclareLocal { slot, locked, forced_type } => {
-                            if *slot >= llen { return Err(SpadeError::runtime("Local slot OOB")); }
-                            let value = self.pop_val()?;
-                            if let Some(ft) = forced_type && !value.matches_type(ft) {
-                                return Err(SpadeError::runtime(format!("Type mismatch: expected {ft:?}, got {}", value.type_name())));
-                            }
-                            let s = &mut self.local_stack[lbase + *slot];
-                            s.value = value; s.locked = *locked; s.forced_type = forced_type.clone();
-                        }
-                        OpCode::StoreLocal(slot) => {
-                            if *slot >= llen { return Err(SpadeError::runtime("Local slot OOB")); }
-                            let value = self.pop_val()?;
-                            assign_slot("<local>", &mut self.local_stack[lbase + *slot], value)?;
-                        }
-                        OpCode::LockLocal(slot) => {
-                            if *slot >= llen { return Err(SpadeError::runtime("Local slot OOB")); }
-                            self.local_stack[lbase + *slot].locked = true;
-                        }
-                        OpCode::IncLocal(slot, delta) => {
-                            if *slot >= llen { return Err(SpadeError::runtime("Local slot OOB")); }
-                            let s = &mut self.local_stack[lbase + *slot];
-                            if !s.locked && (s.forced_type.is_none() || s.forced_type == Some(ValueType::Int))
-                                && let Value::Int(v) = s.value
-                            {
-                                s.value = Value::Int(v.checked_add(*delta).ok_or_else(|| SpadeError::runtime("Integer overflow"))?);
-                            } else {
-                                let cur = s.value.clone();
-                                self.binary_add_vals(cur, Value::Int(*delta))?;
-                                let new_val = self.pop_val()?;
-                                assign_slot("<local>", &mut self.local_stack[lbase + *slot], new_val)?;
-                            }
-                        }
-                        OpCode::GetLocalList(arr_slot, idx_slot) => {
-                            if *arr_slot >= llen || *idx_slot >= llen { return Err(SpadeError::runtime("Local slot OOB")); }
-                            let fallback = {
-                                let a = &self.local_stack[lbase + *arr_slot].value;
-                                let b = &self.local_stack[lbase + *idx_slot].value;
-                                if let (Value::List(list), Value::Int(idx)) = (a, b) {
-                                    let val = list.borrow().get_checked(*idx)?;
-                                    self.stack.push(val);
-                                    None
-                                } else { Some((a.clone(), b.clone())) }
-                            };
-                            if let Some((callee, arg0)) = fallback {
-                                self.frames[frame_idx].ip = ip;
-                                match callee {
-                                    Value::Function(fn_idx) => { self.invoke_fn_slice(fn_idx, &[arg0])?; return Ok(()); }
-                                    other => {
-                                        self.invoke_value(other, vec![arg0], Vec::new())?;
-                                        if self.frames.len() != frame_idx + 1 { return Ok(()); }
-                                    }
-                                }
-                            }
-                        }
-                        OpCode::GetLocalListOffset(arr_slot, idx_slot, delta) => {
-                            if *arr_slot >= llen || *idx_slot >= llen { return Err(SpadeError::runtime("Local slot OOB")); }
-                            let fallback = {
-                                let a = &self.local_stack[lbase + *arr_slot].value;
-                                let b = &self.local_stack[lbase + *idx_slot].value;
-                                if let (Value::List(list), Value::Int(base_idx)) = (a, b) {
-                                    let idx = base_idx.checked_add(*delta).ok_or_else(|| SpadeError::runtime("Integer overflow"))?;
-                                    let val = list.borrow().get_checked(idx)?;
-                                    self.stack.push(val);
-                                    None
-                                } else { Some((a.clone(), b.clone())) }
-                            };
-                            if let Some((callee, bval)) = fallback {
-                                self.binary_add_vals(bval, Value::Int(*delta))?;
-                                let arg0 = self.pop_val()?;
-                                self.frames[frame_idx].ip = ip;
-                                match callee {
-                                    Value::Function(fn_idx) => { self.invoke_fn_slice(fn_idx, &[arg0])?; return Ok(()); }
-                                    other => {
-                                        self.invoke_value(other, vec![arg0], Vec::new())?;
-                                        if self.frames.len() != frame_idx + 1 { return Ok(()); }
-                                    }
-                                }
-                            }
-                        }
-                        OpCode::SetLocalListOffset(arr_slot, idx_slot, delta) => {
-                            if *arr_slot >= llen || *idx_slot >= llen { return Err(SpadeError::runtime("Local slot OOB")); }
-                            let val = self.pop_val()?;
-                            let a = &self.local_stack[lbase + *arr_slot].value;
-                            let b = &self.local_stack[lbase + *idx_slot].value;
-                            match (a, b) {
-                                (Value::List(list), Value::Int(base_idx)) => {
-                                    let idx = base_idx.checked_add(*delta).ok_or_else(|| SpadeError::runtime("Integer overflow"))?;
-                                    list.borrow_mut().set_checked(idx, val)?;
-                                }
-                                (Value::Dic(dic), key) => {
-                                    let dic_rc = Rc::clone(dic);
-                                    let kc = key.clone();
-                                    let ks = if *delta == 0 { kc.to_spade_string() } else {
-                                        self.binary_add_vals(kc, Value::Int(*delta))?;
-                                        self.pop_val()?.to_spade_string()
-                                    };
-                                    let mut d = dic_rc.borrow_mut();
-                                    if let Some((_, ex)) = d.iter_mut().find(|(k, _)| k == &ks) { *ex = val; } else { d.push((ks, val)); }
-                                }
-                                (other, _) => return Err(SpadeError::runtime(format!("Cannot index-assign into {}", other.type_name()))),
-                            }
-                        }
-                        OpCode::CmpLocalJumpFalse { a_slot, b_slot, cmp, target } => {
-                            if *a_slot >= llen || *b_slot >= llen { return Err(SpadeError::runtime("Local slot OOB")); }
-                            let a = &self.local_stack[lbase + *a_slot].value;
-                            let b = &self.local_stack[lbase + *b_slot].value;
-                            let cond = match (a, b) {
-                                (Value::Int(x), Value::Int(y)) => match cmp {
-                                    CmpKind::Lt => x < y, CmpKind::Gt => x > y,
-                                    CmpKind::Lte => x <= y, CmpKind::Gte => x >= y,
-                                    CmpKind::Eq => x == y, CmpKind::Neq => x != y,
-                                },
-                                (Value::Float(x), Value::Float(y)) => match cmp {
-                                    CmpKind::Lt => x < y, CmpKind::Gt => x > y,
-                                    CmpKind::Lte => x <= y, CmpKind::Gte => x >= y,
-                                    CmpKind::Eq => x == y, CmpKind::Neq => x != y,
-                                },
-                                (Value::Int(x), Value::Float(y)) => {
-                                    let xf = *x as f64;
-                                    match cmp { CmpKind::Lt => xf < *y, CmpKind::Gt => xf > *y, CmpKind::Lte => xf <= *y, CmpKind::Gte => xf >= *y, CmpKind::Eq => xf == *y, CmpKind::Neq => xf != *y }
-                                }
-                                (Value::Float(x), Value::Int(y)) => {
-                                    let yf = *y as f64;
-                                    match cmp { CmpKind::Lt => *x < yf, CmpKind::Gt => *x > yf, CmpKind::Lte => *x <= yf, CmpKind::Gte => *x >= yf, CmpKind::Eq => *x == yf, CmpKind::Neq => *x != yf }
-                                }
-                                _ => match cmp {
-                                    CmpKind::Eq => a.spade_eq(b),
-                                    CmpKind::Neq => !a.spade_eq(b),
-                                    _ => return Err(SpadeError::runtime(format!("Cannot compare {} and {}", a.type_name(), b.type_name()))),
-                                },
-                            };
-                            if !cond {
-                                if *target > code_len { return Err(SpadeError::runtime("Jump target OOB")); }
-                                ip = *target;
-                            }
-                        }
-                        OpCode::SetIndex => {
-                            let val = self.pop_val()?; let idx = self.pop_val()?; let obj = self.pop_val()?;
-                            match (obj, idx) {
-                                (Value::List(list), Value::Int(i)) => {
-                                    list.borrow_mut().set_checked(i, val)?;
-                                }
-                                (Value::Dic(dic), key) => {
-                                    let ks = key.to_spade_string(); let mut d = dic.borrow_mut();
-                                    if let Some((_, ex)) = d.iter_mut().find(|(k, _)| k == &ks) { *ex = val; } else { d.push((ks, val)); }
-                                }
-                                (other, _) => return Err(SpadeError::runtime(format!("Cannot index-assign into {}", other.type_name()))),
-                            }
-                        }
-                        OpCode::Add => match (self.stack.pop(), self.stack.pop()) {
-                            (Some(Value::Int(y)), Some(Value::Int(x))) => self.stack.push(Value::Int(x.checked_add(y).ok_or_else(|| SpadeError::runtime("Integer overflow in '+'"))?)),
-                            (Some(b), Some(a)) => self.binary_add_vals(a, b)?,
-                            _ => return Err(SpadeError::runtime("VM stack underflow")),
-                        },
-                        OpCode::Sub => match (self.stack.pop(), self.stack.pop()) {
-                            (Some(Value::Int(y)), Some(Value::Int(x))) => self.stack.push(Value::Int(x.checked_sub(y).ok_or_else(|| SpadeError::runtime("Integer overflow in '-'"))?)),
-                            (Some(b), Some(a)) => self.binary_num_vals(a, b, i64::checked_sub, |x, y| x - y)?,
-                            _ => return Err(SpadeError::runtime("VM stack underflow")),
-                        },
-                        OpCode::Mul => match (self.stack.pop(), self.stack.pop()) {
-                            (Some(Value::Int(y)), Some(Value::Int(x))) => self.stack.push(Value::Int(x.checked_mul(y).ok_or_else(|| SpadeError::runtime("Integer overflow in '*'"))?)),
-                            (Some(Value::Int(n)), Some(Value::Str(s))) | (Some(Value::Str(s)), Some(Value::Int(n))) => {
-                                self.stack.push(Value::Str(Rc::new(s.repeat(n.max(0) as usize))));
-                            }
-                            (Some(b), Some(a)) => self.binary_num_vals(a, b, i64::checked_mul, |x, y| x * y)?,
-                            _ => return Err(SpadeError::runtime("VM stack underflow")),
-                        },
-                        OpCode::Eq => match (self.stack.pop(), self.stack.pop()) {
-                            (Some(Value::Int(y)), Some(Value::Int(x))) => self.stack.push(Value::Bool(x == y)),
-                            (Some(b), Some(a)) => self.stack.push(Value::Bool(a.spade_eq(&b))),
-                            _ => return Err(SpadeError::runtime("VM stack underflow")),
-                        },
-                        OpCode::Neq => match (self.stack.pop(), self.stack.pop()) {
-                            (Some(Value::Int(y)), Some(Value::Int(x))) => self.stack.push(Value::Bool(x != y)),
-                            (Some(b), Some(a)) => self.stack.push(Value::Bool(!a.spade_eq(&b))),
-                            _ => return Err(SpadeError::runtime("VM stack underflow")),
-                        },
-                        OpCode::Lt => match (self.stack.pop(), self.stack.pop()) {
-                            (Some(Value::Int(y)), Some(Value::Int(x))) => self.stack.push(Value::Bool(x < y)),
-                            (Some(b), Some(a)) => self.binary_cmp_vals(a, b, |x, y| x < y, |x, y| x < y)?,
-                            _ => return Err(SpadeError::runtime("VM stack underflow")),
-                        },
-                        OpCode::Gt => match (self.stack.pop(), self.stack.pop()) {
-                            (Some(Value::Int(y)), Some(Value::Int(x))) => self.stack.push(Value::Bool(x > y)),
-                            (Some(b), Some(a)) => self.binary_cmp_vals(a, b, |x, y| x > y, |x, y| x > y)?,
-                            _ => return Err(SpadeError::runtime("VM stack underflow")),
-                        },
-                        OpCode::Lte => match (self.stack.pop(), self.stack.pop()) {
-                            (Some(Value::Int(y)), Some(Value::Int(x))) => self.stack.push(Value::Bool(x <= y)),
-                            (Some(b), Some(a)) => self.binary_cmp_vals(a, b, |x, y| x <= y, |x, y| x <= y)?,
-                            _ => return Err(SpadeError::runtime("VM stack underflow")),
-                        },
-                        OpCode::Gte => match (self.stack.pop(), self.stack.pop()) {
-                            (Some(Value::Int(y)), Some(Value::Int(x))) => self.stack.push(Value::Bool(x >= y)),
-                            (Some(b), Some(a)) => self.binary_cmp_vals(a, b, |x, y| x >= y, |x, y| x >= y)?,
-                            _ => return Err(SpadeError::runtime("VM stack underflow")),
-                        },
-                        OpCode::Jump(target) => {
-                            if *target > code_len { return Err(SpadeError::runtime("Jump target OOB")); }
-                            ip = *target;
-                        }
-                        OpCode::JumpIfFalse(target) => {
-                            let cond = self.pop_val()?;
-                            let truthy = match &cond { Value::Bool(b) => *b, Value::Int(i) => *i != 0, _ => cond.is_truthy() };
-                            if !truthy {
-                                if *target > code_len { return Err(SpadeError::runtime("Jump target OOB")); }
-                                ip = *target;
-                            }
-                        }
-                        OpCode::Pop => { self.stack.pop(); }
-                        OpCode::Call1 => {
-                            let a0 = self.pop_val()?;
-                            let callee = self.pop_val()?;
-                            match (callee, a0) {
-                                (Value::List(list), Value::Int(idx)) => {
-                                    let val = list.borrow().get_checked(idx)?;
-                                    self.stack.push(val);
-                                }
-                                (Value::Function(fn_idx), arg0) => {
-                                    self.frames[frame_idx].ip = ip;
-                                    self.invoke_fn_slice(fn_idx, &[arg0])?;
-                                    return Ok(());
-                                }
-                                (other, arg0) => {
-                                    self.frames[frame_idx].ip = ip;
-                                    self.invoke_value(other, vec![arg0], Vec::new())?;
-                                    if self.frames.len() != frame_idx + 1 { return Ok(()); }
-                                }
-                            }
-                        }
-                        OpCode::Call0 | OpCode::Call2 | OpCode::Call { .. } => {
+                    if fc.orig_to_fast.get(ip).copied().unwrap_or(usize::MAX) != usize::MAX {
+                        return Ok(());
+                    }
+                }
+                if !is_profiled {
+                    loop {
+                        if ip >= code_len {
                             self.frames[frame_idx].ip = ip;
-                            self.step_call(op)?;
-                            if self.frames.len() != frame_idx + 1 { return Ok(()); }
-                        }
-                        OpCode::Return(ret_type) => {
-                            self.frames[frame_idx].ip = ip;
-                            self.exec_return(ret_type.as_ref())?;
                             return Ok(());
                         }
-                        OpCode::Halt => {
-                            self.frames[frame_idx].ip = ip;
-                            if let Some(mut f) = self.frames.pop() {
-                                self.local_stack.truncate(f.local_base);
-                                for s in f.scopes.drain(..) { self.recycle_scope(s); }
-                            }
+                        let op = &code[ip];
+                        ip += 1;
+                        if self.step_one(op, &chunk, &mut ip, frame_idx, lbase, llen, code_len)? {
                             return Ok(());
                         }
-                        _ => {
+                    }
+                } else {
+                    loop {
+                        if ip >= code_len {
                             self.frames[frame_idx].ip = ip;
-                            self.step_cold(op, &chunk)?;
-                            if self.frames.len() != frame_idx + 1 { return Ok(()); }
-                            ip = self.frames[frame_idx].ip;
+                            return Ok(());
+                        }
+                        let op_ip = ip;
+                        let op = &code[ip];
+                        ip += 1;
+                        let (b_idx, is_cold, _) = profile_classify(op);
+                        let do_s = (self.profile.total_ops & PROF_SAMPLE_MASK) == 0;
+                        let line = if do_s { chunk.source_map.get(op_ip).map(|sp| sp.line).unwrap_or(0) } else { 0 };
+                        #[cfg(not(target_arch = "wasm32"))]
+                        let t0 = if do_s { Some(Instant::now()) } else { None };
+                        let done = self.step_one(op, &chunk, &mut ip, frame_idx, lbase, llen, code_len)?;
+                        #[cfg(not(target_arch = "wasm32"))]
+                        let dt_adj = t0.map(|s| (s.elapsed().as_nanos() as u64).saturating_sub(self.profile.clock_overhead_ns)).unwrap_or(0);
+                        #[cfg(target_arch = "wasm32")]
+                        let dt_adj = 0u64;
+                        self.profile.record_unlowered_op(fn_id, b_idx, is_cold, do_s, line, dt_adj);
+                        if done {
+                            return Ok(());
                         }
                     }
                 }
             })();
+
+            #[cfg(not(target_arch = "wasm32"))]
+            if slice_t0.is_some() {
+                if let Some(st0) = self.profile.active_slice_t0.take() {
+                    let slice_dt = st0.elapsed().as_nanos() as u64;
+                    let self_dt = slice_dt.saturating_sub(self.profile.slice_sub_ns);
+                    self.profile.add_fn_self_ns(fn_id, self_dt);
+                }
+            }
 
             if let Err(mut err) = loop_res {
                 if err.span.is_none()
@@ -1113,7 +2301,10 @@ impl<'a, H: HostIo> Vm<'a, H> {
                     let frame = self.frames.last_mut().unwrap();
                     frame.scopes.push(err_scope);
                     frame.ip = tf.catch_ip;
-                } else { return Err(err); }
+                } else {
+                    self.profile.slice_sub_ns = saved_sub;
+                    return Err(err);
+                }
             } else if self.frames.len() == frame_idx + 1 && self.frames[frame_idx].ip >= code_len {
                 let mut finished = self.frames.pop().unwrap();
                 self.local_stack.truncate(finished.local_base);
@@ -1123,6 +2314,7 @@ impl<'a, H: HostIo> Vm<'a, H> {
                 if !finished.return_to_caller { break; }
             }
         }
+        self.profile.slice_sub_ns = saved_sub;
         Ok(())
     }
 
@@ -1187,6 +2379,510 @@ impl<'a, H: HostIo> Vm<'a, H> {
     }
 
     #[cold]
+    #[inline(always)]
+    fn step_one(
+        &mut self,
+        op: &OpCode,
+        chunk: &Arc<Chunk>,
+        ip: &mut usize,
+        frame_idx: usize,
+        lbase: usize,
+        llen: usize,
+        code_len: usize,
+    ) -> Result<bool, SpadeError> {
+        match op {
+                        OpCode::LoadConst(idx) => {
+                            let c = chunk.constants.get(*idx).ok_or_else(|| SpadeError::runtime("Constant OOB"))?;
+                            let val = match c {
+                                Constant::Int(v) => Value::Int(*v), Constant::Float(v) => Value::Float(*v),
+                                Constant::Str(s) => Value::Str(Rc::new(s.clone())), Constant::Bool(b) => Value::Bool(*b),
+                                Constant::Null => Value::Null, Constant::Raw(r) => Value::Raw(Rc::new(r.clone())),
+                                Constant::FuncRef(i) => Value::Function(*i), Constant::ClassRef(i) => Value::Class(*i),
+                                Constant::EventRef(i) => Value::Event(*i), Constant::SetRef(i) => Value::Set(*i),
+                            };
+                            self.stack.push(val);
+                        }
+                        OpCode::LoadVar(name) => {
+                            if frame_idx == 0 && self.frames[0].scopes.len() == 1 {
+                                let ci = *ip - 1;
+                                let cached = self.frames[0].var_cache.get(ci).copied().unwrap_or(usize::MAX);
+                                let vars = &self.frames[0].scopes[0].vars;
+                                if cached != usize::MAX
+                                    && let Some((k, slot)) = vars.get(cached)
+                                    && k == name
+                                {
+                                    if self.profile.enabled { self.profile.record_var(name, true); }
+                                    self.stack.push(slot.value.clone());
+                                    return Ok(false);
+                                }
+                                if cached != usize::MAX && (cached & (1usize << (usize::BITS - 1))) != 0 && vars.is_empty() {
+                                    if self.profile.enabled { self.profile.record_var(name, true); }
+                                    self.stack.push(Value::Function(cached & !(1usize << (usize::BITS - 1))));
+                                    return Ok(false);
+                                }
+                                if let Some(pos) = vars.iter().rposition(|(k, _)| k == name) {
+                                    let val = vars[pos].1.value.clone();
+                                    if ci < self.frames[0].var_cache.len() {
+                                        self.frames[0].var_cache[ci] = pos;
+                                    }
+                                    if self.profile.enabled { self.profile.record_var(name, true); }
+                                    self.stack.push(val);
+                                    return Ok(false);
+                                }
+                            }
+                            if self.profile.enabled { self.profile.record_var(name, false); }
+                            let val = self.resolve_var(name)?;
+                            if frame_idx == 0 && self.frames[0].scopes.len() == 1 && self.frames[0].scopes[0].vars.is_empty()
+                                && let Value::Function(fi) = val
+                            {
+                                let ci = *ip - 1;
+                                if ci < self.frames[0].var_cache.len() {
+                                    self.frames[0].var_cache[ci] = fi | (1usize << (usize::BITS - 1));
+                                }
+                            }
+                            self.stack.push(val);
+                        }
+                        OpCode::StoreVar(name) => {
+                            let val = self.pop_val()?;
+                            if frame_idx == 0 && !self.has_api_vars && self.frames[0].scopes.len() == 1 {
+                                let ci = *ip - 1;
+                                let cached = self.frames[0].var_cache.get(ci).copied().unwrap_or(usize::MAX);
+                                let f0 = &mut self.frames[0];
+                                let vars = &mut f0.scopes[0].vars;
+                                if cached != usize::MAX
+                                    && let Some((k, slot)) = vars.get_mut(cached)
+                                    && k == name
+                                {
+                                    assign_slot(name, slot, val)?;
+                                    if self.profile.enabled { self.profile.record_var(name, true); }
+                                    return Ok(false);
+                                }
+                                if let Some(pos) = vars.iter().rposition(|(k, _)| k == name) {
+                                    if ci < f0.var_cache.len() {
+                                        f0.var_cache[ci] = pos;
+                                    }
+                                    assign_slot(name, &mut vars[pos].1, val)?;
+                                    if self.profile.enabled { self.profile.record_var(name, true); }
+                                    return Ok(false);
+                                }
+                            }
+                            if self.profile.enabled { self.profile.record_var(name, false); }
+                            if self.has_api_vars && let Ok(mut st) = self.api_state.lock() && st.vars.contains_key(name) {
+                                st.vars.insert(name.clone(), val.to_spade_string());
+                            }
+                            self.store_var(name, val)?;
+                        }
+                        OpCode::LoadLocal(slot) => {
+                            if *slot >= llen { return Err(SpadeError::runtime("Local slot OOB")); }
+                            let val = self.local_stack[lbase + *slot].value.clone();
+                            self.stack.push(val);
+                        }
+                        OpCode::DeclareLocal { slot, locked, forced_type } => {
+                            if *slot >= llen { return Err(SpadeError::runtime("Local slot OOB")); }
+                            let value = self.pop_val()?;
+                            if let Some(ft) = forced_type && !value.matches_type(ft) {
+                                return Err(SpadeError::runtime(format!("Type mismatch: expected {ft:?}, got {}", value.type_name())));
+                            }
+                            let s = &mut self.local_stack[lbase + *slot];
+                            s.value = value; s.locked = *locked; s.forced_type = forced_type.clone();
+                        }
+                        OpCode::StoreLocal(slot) => {
+                            if *slot >= llen { return Err(SpadeError::runtime("Local slot OOB")); }
+                            let value = self.pop_val()?;
+                            assign_slot("<local>", &mut self.local_stack[lbase + *slot], value)?;
+                        }
+                        OpCode::LockLocal(slot) => {
+                            if *slot >= llen { return Err(SpadeError::runtime("Local slot OOB")); }
+                            self.local_stack[lbase + *slot].locked = true;
+                        }
+                        OpCode::IncLocal(slot, delta) => {
+                            if *slot >= llen { return Err(SpadeError::runtime("Local slot OOB")); }
+                            let s = &mut self.local_stack[lbase + *slot];
+                            if !s.locked && (s.forced_type.is_none() || s.forced_type == Some(ValueType::Int))
+                                && let Value::Int(v) = s.value
+                            {
+                                s.value = Value::Int(v.checked_add(*delta).ok_or_else(|| SpadeError::runtime("Integer overflow"))?);
+                            } else {
+                                let cur = s.value.clone();
+                                self.binary_add_vals(cur, Value::Int(*delta))?;
+                                let new_val = self.pop_val()?;
+                                assign_slot("<local>", &mut self.local_stack[lbase + *slot], new_val)?;
+                            }
+                        }
+                        OpCode::GetLocalList(arr_slot, idx_slot) => {
+                            if *arr_slot >= llen || *idx_slot >= llen { return Err(SpadeError::runtime("Local slot OOB")); }
+                            let fallback = {
+                                let a = &self.local_stack[lbase + *arr_slot].value;
+                                let b = &self.local_stack[lbase + *idx_slot].value;
+                                if let (Value::List(list), Value::Int(idx)) = (a, b) {
+                                    let val = list.borrow().get_checked(*idx)?;
+                                    self.stack.push(val);
+                                    None
+                                } else { Some((a.clone(), b.clone())) }
+                            };
+                            if let Some((callee, arg0)) = fallback {
+                                self.frames[frame_idx].ip = *ip;
+                                match callee {
+                                    Value::Function(fn_idx) => { self.invoke_fn_slice(fn_idx, &[arg0])?; return Ok(true); }
+                                    other => {
+                                        self.invoke_value(other, vec![arg0], Vec::new())?;
+                                        if self.frames.len() != frame_idx + 1 { return Ok(true); }
+                                    }
+                                }
+                            }
+                        }
+                        OpCode::GetLocalListOffset(arr_slot, idx_slot, delta) => {
+                            if *arr_slot >= llen || *idx_slot >= llen { return Err(SpadeError::runtime("Local slot OOB")); }
+                            let fallback = {
+                                let a = &self.local_stack[lbase + *arr_slot].value;
+                                let b = &self.local_stack[lbase + *idx_slot].value;
+                                if let (Value::List(list), Value::Int(base_idx)) = (a, b) {
+                                    let idx = base_idx.checked_add(*delta).ok_or_else(|| SpadeError::runtime("Integer overflow"))?;
+                                    let val = list.borrow().get_checked(idx)?;
+                                    self.stack.push(val);
+                                    None
+                                } else { Some((a.clone(), b.clone())) }
+                            };
+                            if let Some((callee, bval)) = fallback {
+                                self.binary_add_vals(bval, Value::Int(*delta))?;
+                                let arg0 = self.pop_val()?;
+                                self.frames[frame_idx].ip = *ip;
+                                match callee {
+                                    Value::Function(fn_idx) => { self.invoke_fn_slice(fn_idx, &[arg0])?; return Ok(true); }
+                                    other => {
+                                        self.invoke_value(other, vec![arg0], Vec::new())?;
+                                        if self.frames.len() != frame_idx + 1 { return Ok(true); }
+                                    }
+                                }
+                            }
+                        }
+                        OpCode::SetLocalListOffset(arr_slot, idx_slot, delta) => {
+                            if *arr_slot >= llen || *idx_slot >= llen { return Err(SpadeError::runtime("Local slot OOB")); }
+                            let val = self.pop_val()?;
+                            let a = &self.local_stack[lbase + *arr_slot].value;
+                            let b = &self.local_stack[lbase + *idx_slot].value;
+                            match (a, b) {
+                                (Value::List(list), Value::Int(base_idx)) => {
+                                    let idx = base_idx.checked_add(*delta).ok_or_else(|| SpadeError::runtime("Integer overflow"))?;
+                                    list.borrow_mut().set_checked(idx, val)?;
+                                }
+                                (Value::Dic(dic), key) => {
+                                    let dic_rc = Rc::clone(dic);
+                                    let kc = key.clone();
+                                    let ks = if *delta == 0 { kc.to_spade_string() } else {
+                                        self.binary_add_vals(kc, Value::Int(*delta))?;
+                                        self.pop_val()?.to_spade_string()
+                                    };
+                                    let mut d = dic_rc.borrow_mut();
+                                    if let Some((_, ex)) = d.iter_mut().find(|(k, _)| k == &ks) { *ex = val; } else { d.push((ks, val)); }
+                                }
+                                (other, _) => return Err(SpadeError::runtime(format!("Cannot index-assign into {}", other.type_name()))),
+                            }
+                        }
+                        OpCode::CmpLocalJumpFalse { a_slot, b_slot, cmp, target } => {
+                            if *a_slot >= llen || *b_slot >= llen { return Err(SpadeError::runtime("Local slot OOB")); }
+                            let a = &self.local_stack[lbase + *a_slot].value;
+                            let b = &self.local_stack[lbase + *b_slot].value;
+                            let cond = match (a, b) {
+                                (Value::Int(x), Value::Int(y)) => match cmp {
+                                    CmpKind::Lt => x < y, CmpKind::Gt => x > y,
+                                    CmpKind::Lte => x <= y, CmpKind::Gte => x >= y,
+                                    CmpKind::Eq => x == y, CmpKind::Neq => x != y,
+                                },
+                                (Value::Float(x), Value::Float(y)) => match cmp {
+                                    CmpKind::Lt => x < y, CmpKind::Gt => x > y,
+                                    CmpKind::Lte => x <= y, CmpKind::Gte => x >= y,
+                                    CmpKind::Eq => x == y, CmpKind::Neq => x != y,
+                                },
+                                (Value::Int(x), Value::Float(y)) => {
+                                    let xf = *x as f64;
+                                    match cmp { CmpKind::Lt => xf < *y, CmpKind::Gt => xf > *y, CmpKind::Lte => xf <= *y, CmpKind::Gte => xf >= *y, CmpKind::Eq => xf == *y, CmpKind::Neq => xf != *y }
+                                }
+                                (Value::Float(x), Value::Int(y)) => {
+                                    let yf = *y as f64;
+                                    match cmp { CmpKind::Lt => *x < yf, CmpKind::Gt => *x > yf, CmpKind::Lte => *x <= yf, CmpKind::Gte => *x >= yf, CmpKind::Eq => *x == yf, CmpKind::Neq => *x != yf }
+                                }
+                                _ => match cmp {
+                                    CmpKind::Eq => a.spade_eq(b),
+                                    CmpKind::Neq => !a.spade_eq(b),
+                                    _ => return Err(SpadeError::runtime(format!("Cannot compare {} and {}", a.type_name(), b.type_name()))),
+                                },
+                            };
+                            if !cond {
+                                if *target > code_len { return Err(SpadeError::runtime("Jump target OOB")); }
+                                *ip = *target;
+                            }
+                        }
+                        OpCode::SetIndex => {
+                            if self.profile.enabled { self.profile.list_ops += 1; }
+                            let val = self.pop_val()?; let idx = self.pop_val()?; let obj = self.pop_val()?;
+                            match (obj, idx) {
+                                (Value::List(list), Value::Int(i)) => {
+                                    list.borrow_mut().set_checked(i, val)?;
+                                }
+                                (Value::Dic(dic), key) => {
+                                    let ks = key.to_spade_string(); let mut d = dic.borrow_mut();
+                                    if let Some((_, ex)) = d.iter_mut().find(|(k, _)| k == &ks) { *ex = val; } else { d.push((ks, val)); }
+                                }
+                                (other, _) => return Err(SpadeError::runtime(format!("Cannot index-assign into {}", other.type_name()))),
+                            }
+                        }
+                        OpCode::Add => {
+                            let slen = self.stack.len();
+                            if slen < 2 { return Err(SpadeError::runtime("VM stack underflow")); }
+                            match (&self.stack[slen - 2], &self.stack[slen - 1]) {
+                                (Value::Int(x), Value::Int(y)) => {
+                                    let r = x.checked_add(*y).ok_or_else(|| SpadeError::runtime("Integer overflow in '+'"))?;
+                                    self.stack[slen - 2] = Value::Int(r);
+                                    self.stack.pop();
+                                }
+                                (Value::Float(x), Value::Float(y)) => {
+                                    let r = *x + *y;
+                                    self.stack[slen - 2] = Value::Float(r);
+                                    self.stack.pop();
+                                }
+                                _ => {
+                                    let b = self.stack.pop().unwrap();
+                                    let a = self.stack.pop().unwrap();
+                                    self.binary_add_vals(a, b)?;
+                                }
+                            }
+                        }
+                        OpCode::Sub => {
+                            let slen = self.stack.len();
+                            if slen < 2 { return Err(SpadeError::runtime("VM stack underflow")); }
+                            match (&self.stack[slen - 2], &self.stack[slen - 1]) {
+                                (Value::Int(x), Value::Int(y)) => {
+                                    let r = x.checked_sub(*y).ok_or_else(|| SpadeError::runtime("Integer overflow in '-'"))?;
+                                    self.stack[slen - 2] = Value::Int(r);
+                                    self.stack.pop();
+                                }
+                                (Value::Float(x), Value::Float(y)) => {
+                                    let r = *x - *y;
+                                    self.stack[slen - 2] = Value::Float(r);
+                                    self.stack.pop();
+                                }
+                                _ => {
+                                    let b = self.stack.pop().unwrap();
+                                    let a = self.stack.pop().unwrap();
+                                    self.binary_num_vals(a, b, i64::checked_sub, |x, y| x - y)?;
+                                }
+                            }
+                        }
+                        OpCode::Mul => {
+                            let slen = self.stack.len();
+                            if slen < 2 { return Err(SpadeError::runtime("VM stack underflow")); }
+                            match (&self.stack[slen - 2], &self.stack[slen - 1]) {
+                                (Value::Int(x), Value::Int(y)) => {
+                                    let r = x.checked_mul(*y).ok_or_else(|| SpadeError::runtime("Integer overflow in '*'"))?;
+                                    self.stack[slen - 2] = Value::Int(r);
+                                    self.stack.pop();
+                                }
+                                (Value::Float(x), Value::Float(y)) => {
+                                    let r = *x * *y;
+                                    self.stack[slen - 2] = Value::Float(r);
+                                    self.stack.pop();
+                                }
+                                _ => {
+                                    let b = self.stack.pop().unwrap();
+                                    let a = self.stack.pop().unwrap();
+                                    match (a, b) {
+                                        (Value::Str(s), Value::Int(n)) | (Value::Int(n), Value::Str(s)) => {
+                                            self.stack.push(Value::Str(Rc::new(s.repeat(n.max(0) as usize))));
+                                        }
+                                        (a, b) => self.binary_num_vals(a, b, i64::checked_mul, |x, y| x * y)?,
+                                    }
+                                }
+                            }
+                        }
+                        OpCode::Div => {
+                            let slen = self.stack.len();
+                            if slen < 2 { return Err(SpadeError::runtime("VM stack underflow")); }
+                            match (&self.stack[slen - 2], &self.stack[slen - 1]) {
+                                (Value::Int(x), Value::Int(y)) => {
+                                    if *y == 0 { return Err(SpadeError::runtime("Division by zero")); }
+                                    let r = x.checked_div(*y).ok_or_else(|| SpadeError::runtime("Integer overflow in '/'"))?;
+                                    self.stack[slen - 2] = Value::Int(r);
+                                    self.stack.pop();
+                                }
+                                (Value::Float(x), Value::Float(y)) => {
+                                    let r = *x / *y;
+                                    self.stack[slen - 2] = Value::Float(r);
+                                    self.stack.pop();
+                                }
+                                _ => self.binary_div()?,
+                            }
+                        }
+                        OpCode::Mod => {
+                            let slen = self.stack.len();
+                            if slen < 2 { return Err(SpadeError::runtime("VM stack underflow")); }
+                            match (&self.stack[slen - 2], &self.stack[slen - 1]) {
+                                (Value::Int(x), Value::Int(y)) => {
+                                    if *y == 0 { return Err(SpadeError::runtime("Modulo by zero")); }
+                                    let r = x.checked_rem(*y).ok_or_else(|| SpadeError::runtime("Integer overflow in '%'"))?;
+                                    self.stack[slen - 2] = Value::Int(r);
+                                    self.stack.pop();
+                                }
+                                (Value::Float(x), Value::Float(y)) => {
+                                    let r = *x % *y;
+                                    self.stack[slen - 2] = Value::Float(r);
+                                    self.stack.pop();
+                                }
+                                _ => self.binary_mod()?,
+                            }
+                        }
+                        OpCode::And => {
+                            let slen = self.stack.len();
+                            if slen < 2 { return Err(SpadeError::runtime("VM stack underflow")); }
+                            let r = match (&self.stack[slen - 2], &self.stack[slen - 1]) {
+                                (Value::Bool(x), Value::Bool(y)) => *x && *y,
+                                (a, b) => a.is_truthy() && b.is_truthy(),
+                            };
+                            self.stack[slen - 2] = Value::Bool(r);
+                            self.stack.pop();
+                        }
+                        OpCode::Or => {
+                            let slen = self.stack.len();
+                            if slen < 2 { return Err(SpadeError::runtime("VM stack underflow")); }
+                            let r = match (&self.stack[slen - 2], &self.stack[slen - 1]) {
+                                (Value::Bool(x), Value::Bool(y)) => *x || *y,
+                                (a, b) => a.is_truthy() || b.is_truthy(),
+                            };
+                            self.stack[slen - 2] = Value::Bool(r);
+                            self.stack.pop();
+                        }
+                        OpCode::Not => {
+                            let Some(top) = self.stack.last_mut() else { return Err(SpadeError::runtime("VM stack underflow")); };
+                            let r = match &*top { Value::Bool(b) => !*b, o => !o.is_truthy() };
+                            *top = Value::Bool(r);
+                        }
+                        OpCode::Neg => {
+                            let Some(top) = self.stack.last_mut() else { return Err(SpadeError::runtime("VM stack underflow")); };
+                            match top {
+                                Value::Int(i) => *top = Value::Int(i.checked_neg().ok_or_else(|| SpadeError::runtime("Integer overflow in unary '-'"))?),
+                                Value::Float(f) => *top = Value::Float(-*f),
+                                o => return Err(SpadeError::runtime(format!("Cannot negate {}", o.type_name()))),
+                            }
+                        }
+                        OpCode::Eq => {
+                            let slen = self.stack.len();
+                            if slen < 2 { return Err(SpadeError::runtime("VM stack underflow")); }
+                            let r = match (&self.stack[slen - 2], &self.stack[slen - 1]) {
+                                (Value::Int(x), Value::Int(y)) => *x == *y,
+                                (Value::Float(x), Value::Float(y)) => *x == *y,
+                                (a, b) => a.spade_eq(b),
+                            };
+                            self.stack[slen - 2] = Value::Bool(r);
+                            self.stack.pop();
+                        }
+                        OpCode::Neq => {
+                            let slen = self.stack.len();
+                            if slen < 2 { return Err(SpadeError::runtime("VM stack underflow")); }
+                            let r = match (&self.stack[slen - 2], &self.stack[slen - 1]) {
+                                (Value::Int(x), Value::Int(y)) => *x != *y,
+                                (Value::Float(x), Value::Float(y)) => *x != *y,
+                                (a, b) => !a.spade_eq(b),
+                            };
+                            self.stack[slen - 2] = Value::Bool(r);
+                            self.stack.pop();
+                        }
+                        OpCode::Lt => {
+                            let slen = self.stack.len();
+                            if slen < 2 { return Err(SpadeError::runtime("VM stack underflow")); }
+                            match (&self.stack[slen - 2], &self.stack[slen - 1]) {
+                                (Value::Int(x), Value::Int(y)) => { let r = *x < *y; self.stack[slen - 2] = Value::Bool(r); self.stack.pop(); }
+                                (Value::Float(x), Value::Float(y)) => { let r = *x < *y; self.stack[slen - 2] = Value::Bool(r); self.stack.pop(); }
+                                _ => { let b = self.stack.pop().unwrap(); let a = self.stack.pop().unwrap(); self.binary_cmp_vals(a, b, |x, y| x < y, |x, y| x < y)?; }
+                            }
+                        }
+                        OpCode::Gt => {
+                            let slen = self.stack.len();
+                            if slen < 2 { return Err(SpadeError::runtime("VM stack underflow")); }
+                            match (&self.stack[slen - 2], &self.stack[slen - 1]) {
+                                (Value::Int(x), Value::Int(y)) => { let r = *x > *y; self.stack[slen - 2] = Value::Bool(r); self.stack.pop(); }
+                                (Value::Float(x), Value::Float(y)) => { let r = *x > *y; self.stack[slen - 2] = Value::Bool(r); self.stack.pop(); }
+                                _ => { let b = self.stack.pop().unwrap(); let a = self.stack.pop().unwrap(); self.binary_cmp_vals(a, b, |x, y| x > y, |x, y| x > y)?; }
+                            }
+                        }
+                        OpCode::Lte => {
+                            let slen = self.stack.len();
+                            if slen < 2 { return Err(SpadeError::runtime("VM stack underflow")); }
+                            match (&self.stack[slen - 2], &self.stack[slen - 1]) {
+                                (Value::Int(x), Value::Int(y)) => { let r = *x <= *y; self.stack[slen - 2] = Value::Bool(r); self.stack.pop(); }
+                                (Value::Float(x), Value::Float(y)) => { let r = *x <= *y; self.stack[slen - 2] = Value::Bool(r); self.stack.pop(); }
+                                _ => { let b = self.stack.pop().unwrap(); let a = self.stack.pop().unwrap(); self.binary_cmp_vals(a, b, |x, y| x <= y, |x, y| x <= y)?; }
+                            }
+                        }
+                        OpCode::Gte => {
+                            let slen = self.stack.len();
+                            if slen < 2 { return Err(SpadeError::runtime("VM stack underflow")); }
+                            match (&self.stack[slen - 2], &self.stack[slen - 1]) {
+                                (Value::Int(x), Value::Int(y)) => { let r = *x >= *y; self.stack[slen - 2] = Value::Bool(r); self.stack.pop(); }
+                                (Value::Float(x), Value::Float(y)) => { let r = *x >= *y; self.stack[slen - 2] = Value::Bool(r); self.stack.pop(); }
+                                _ => { let b = self.stack.pop().unwrap(); let a = self.stack.pop().unwrap(); self.binary_cmp_vals(a, b, |x, y| x >= y, |x, y| x >= y)?; }
+                            }
+                        }
+                        OpCode::Jump(target) => {
+                            if *target > code_len { return Err(SpadeError::runtime("Jump target OOB")); }
+                            *ip = *target;
+                        }
+                        OpCode::JumpIfFalse(target) => {
+                            let cond = self.pop_val()?;
+                            let truthy = match &cond { Value::Bool(b) => *b, Value::Int(i) => *i != 0, _ => cond.is_truthy() };
+                            if !truthy {
+                                if *target > code_len { return Err(SpadeError::runtime("Jump target OOB")); }
+                                *ip = *target;
+                            }
+                        }
+                        OpCode::Pop => { self.stack.pop(); }
+                        OpCode::Call1 => {
+                            let a0 = self.pop_val()?;
+                            let callee = self.pop_val()?;
+                            match (callee, a0) {
+                                (Value::List(list), Value::Int(idx)) => {
+                                    let val = list.borrow().get_checked(idx)?;
+                                    self.stack.push(val);
+                                }
+                                (Value::Function(fn_idx), arg0) => {
+                                    self.frames[frame_idx].ip = *ip;
+                                    self.invoke_fn_slice(fn_idx, &[arg0])?;
+                                    return Ok(true);
+                                }
+                                (other, arg0) => {
+                                    self.frames[frame_idx].ip = *ip;
+                                    self.invoke_value(other, vec![arg0], Vec::new())?;
+                                    if self.frames.len() != frame_idx + 1 { return Ok(true); }
+                                }
+                            }
+                        }
+                        OpCode::Call0 | OpCode::Call2 | OpCode::Call { .. } => {
+                            self.frames[frame_idx].ip = *ip;
+                            self.step_call(op)?;
+                            if self.frames.len() != frame_idx + 1 { return Ok(true); }
+                        }
+                        OpCode::Return(ret_type) => {
+                            self.frames[frame_idx].ip = *ip;
+                            self.exec_return(ret_type.as_ref())?;
+                            return Ok(true);
+                        }
+                        OpCode::Halt => {
+                            self.frames[frame_idx].ip = *ip;
+                            if let Some(mut f) = self.frames.pop() {
+                                self.local_stack.truncate(f.local_base);
+                                for s in f.scopes.drain(..) { self.recycle_scope(s); }
+                            }
+                            return Ok(true);
+                        }
+                        _ => {
+                            self.frames[frame_idx].ip = *ip;
+                            self.step_cold(op, &chunk)?;
+                            if self.frames.len() != frame_idx + 1 { return Ok(true); }
+                            *ip = self.frames[frame_idx].ip;
+                        }
+        }
+        Ok(false)
+    }
+
     #[inline(never)]
     fn step_cold(&mut self, op: &OpCode, chunk: &Chunk) -> Result<(), SpadeError> {
         match op {
@@ -1220,14 +2916,17 @@ impl<'a, H: HostIo> Vm<'a, H> {
                 if let Some(ft) = forced_type && !value.matches_type(ft) {
                     return Err(SpadeError::runtime(format!("Type mismatch for '{name}': expected {ft:?}, got {}", value.type_name())));
                 }
-                if *visibility == Visibility::Global && let Ok(mut st) = self.api_state.lock() {
-                    st.vars.insert(name.clone(), value.to_spade_string());
+                if *visibility == Visibility::Global {
+                    self.has_api_vars = true;
+                    if let Ok(mut st) = self.api_state.lock() {
+                        st.vars.insert(name.clone(), value.to_spade_string());
+                    }
                 }
                 self.declare_var_slot(name.clone(), VarSlot { value, locked: *locked, visibility: *visibility, forced_type: forced_type.clone() });
             }
             OpCode::StoreVar(name) => {
                 let val = self.pop_val()?;
-                if let Ok(mut st) = self.api_state.lock() && st.vars.contains_key(name) {
+                if self.has_api_vars && let Ok(mut st) = self.api_state.lock() && st.vars.contains_key(name) {
                     st.vars.insert(name.clone(), val.to_spade_string());
                 }
                 self.store_var(name, val)?;
@@ -1884,7 +3583,15 @@ impl<'a, H: HostIo> Vm<'a, H> {
                     (b.callable_func, b.callable_method.clone())
                 };
                 if let Some((recv, kind)) = cm {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let bname = if self.profile.enabled { Some(format!("{kind:?}")) } else { None };
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let bt0 = if self.profile.enabled { Some(Instant::now()) } else { None };
                     let r = self.invoke_builtin(kind, Some(*recv), pos_args, named_args)?;
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let (Some(t0), Some(nm)) = (bt0, bname.as_deref()) {
+                        self.profile.record_builtin(nm, t0.elapsed().as_nanos() as u64);
+                    }
                     self.stack.push(r);
                     return Ok(());
                 }
@@ -1914,13 +3621,29 @@ impl<'a, H: HostIo> Vm<'a, H> {
                 }
             }
             Value::Builtin(kind) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                    let bname = if self.profile.enabled { Some(format!("{kind:?}")) } else { None };
+                #[cfg(not(target_arch = "wasm32"))]
+                let bt0 = if self.profile.enabled { Some(Instant::now()) } else { None };
                 let r = self.invoke_builtin(kind, None, pos_args, named_args)?;
+                #[cfg(not(target_arch = "wasm32"))]
+                if let (Some(t0), Some(nm)) = (bt0, bname.as_deref()) {
+                    self.profile.record_builtin(nm, t0.elapsed().as_nanos() as u64);
+                }
                 if let Some(ev_idx) = attached_ev { self.invoke_event(ev_idx)?; }
                 self.stack.push(r); Ok(())
             }
             Value::BoundMethod(bm) => match &bm.1 {
                 MethodTarget::Builtin(kind) => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let bname = if self.profile.enabled { Some(format!("{kind:?}")) } else { None };
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let bt0 = if self.profile.enabled { Some(Instant::now()) } else { None };
                     let r = self.invoke_builtin(kind.clone(), Some(bm.0.clone()), pos_args, named_args)?;
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let (Some(t0), Some(nm)) = (bt0, bname.as_deref()) {
+                        self.profile.record_builtin(nm, t0.elapsed().as_nanos() as u64);
+                    }
                     if let Some(ev_idx) = attached_ev { self.invoke_event(ev_idx)?; }
                     self.stack.push(r); Ok(())
                 }
@@ -1966,7 +3689,8 @@ impl<'a, H: HostIo> Vm<'a, H> {
             for (i, val) in args.iter().take(proto.params.len()).enumerate() {
                 self.local_stack[base + i].value = val.clone();
             }
-            self.frames.push(CallFrame { chunk, ip: 0, local_base: base, local_len: proto.num_locals, scopes: vec![scope], fn_label, return_to_caller: true });
+            if self.profile.enabled { self.profile.record_fn_call(fn_idx); }
+            self.frames.push(CallFrame { chunk, ip: 0, local_base: base, local_len: proto.num_locals, scopes: vec![scope], fn_label, return_to_caller: true, var_cache: Vec::new(), fn_idx: Some(fn_idx) });
             return Ok(());
         }
         self.recycle_scope(scope);
@@ -1999,7 +3723,8 @@ impl<'a, H: HostIo> Vm<'a, H> {
                     };
                 }
             }
-            self.frames.push(CallFrame { chunk, ip: 0, local_base: base, local_len: num_locals, scopes: vec![scope], fn_label, return_to_caller: true });
+            if self.profile.enabled { self.profile.record_fn_call(fn_idx); }
+            self.frames.push(CallFrame { chunk, ip: 0, local_base: base, local_len: num_locals, scopes: vec![scope], fn_label, return_to_caller: true, var_cache: Vec::new(), fn_idx: Some(fn_idx) });
         } else {
             let mut pos_iter = pos_args.into_iter();
             let mut named_map: HashMap<String, Value> = named_args.into_iter().collect();
@@ -2014,7 +3739,8 @@ impl<'a, H: HostIo> Vm<'a, H> {
                     }
                 }
             }
-            self.frames.push(CallFrame { chunk, ip: 0, local_base: self.local_stack.len(), local_len: 0, scopes: vec![scope], fn_label, return_to_caller: true });
+            if self.profile.enabled { self.profile.record_fn_call(fn_idx); }
+            self.frames.push(CallFrame { chunk, ip: 0, local_base: self.local_stack.len(), local_len: 0, scopes: vec![scope], fn_label, return_to_caller: true, var_cache: Vec::new(), fn_idx: Some(fn_idx) });
         }
         Ok(())
     }
@@ -2026,7 +3752,7 @@ impl<'a, H: HostIo> Vm<'a, H> {
         let chunk = Arc::clone(&self.module.events.get(ev_idx).ok_or_else(|| SpadeError::runtime(format!("Invalid event index #{ev_idx}")))?.chunk);
         let target_depth = self.frames.len();
         let scope = self.take_scope(None);
-        self.frames.push(CallFrame { chunk, ip: 0, local_base: self.local_stack.len(), local_len: 0, scopes: vec![scope], fn_label: None, return_to_caller: true });
+        self.frames.push(CallFrame { chunk, ip: 0, local_base: self.local_stack.len(), local_len: 0, scopes: vec![scope], fn_label: None, return_to_caller: true, var_cache: Vec::new(), fn_idx: None });
         self.run_until_depth(target_depth)?;
         let _ = self.stack.pop();
         Ok(())
@@ -2049,7 +3775,7 @@ impl<'a, H: HostIo> Vm<'a, H> {
                 scope.insert(p.clone(), VarSlot { value: arg_iter.next().unwrap_or(Value::Null), locked: false, visibility: Visibility::Private, forced_type: None });
             }
             let target_depth = self.frames.len();
-            self.frames.push(CallFrame { chunk, ip: 0, local_base: self.local_stack.len(), local_len: 0, scopes: vec![scope], fn_label: None, return_to_caller: true });
+            self.frames.push(CallFrame { chunk, ip: 0, local_base: self.local_stack.len(), local_len: 0, scopes: vec![scope], fn_label: None, return_to_caller: true, var_cache: Vec::new(), fn_idx: None });
             self.run_until_depth(target_depth)?;
             let _ = self.stack.pop();
         }
@@ -2073,7 +3799,7 @@ impl<'a, H: HostIo> Vm<'a, H> {
         }
         let target_depth = self.frames.len();
         let scope = self.take_scope(None);
-        self.frames.push(CallFrame { chunk, ip: 0, local_base: self.local_stack.len(), local_len: 0, scopes: vec![scope], fn_label: None, return_to_caller: true });
+        self.frames.push(CallFrame { chunk, ip: 0, local_base: self.local_stack.len(), local_len: 0, scopes: vec![scope], fn_label: None, return_to_caller: true, var_cache: Vec::new(), fn_idx: None });
         self.run_until_depth(target_depth)?;
         Ok(self.stack.pop().unwrap_or(Value::Null))
     }

@@ -1,3 +1,12 @@
+// ============================================================================
+// Core Rules of SpadeScript (see src/lib.rs):
+//   1. Simple when you want it, complex when you want it (Never Need)
+//   2. Set and forget
+//   3. Simplicity, understanding, and flexibility matter more
+//   4. Fits everywhere, light, yet EXTREMELY fast
+//   5. More forgiving than HTML
+// ============================================================================
+
 use crate::ast::*;
 use crate::bytecode::*;
 use crate::span::{SpadeError, Span};
@@ -13,6 +22,7 @@ pub struct Compiler {
     loop_stack: Vec<LoopContext>, current_scope_depth: usize,
     in_fast_fn: bool, labeled_depth: usize,
     local_scopes: Vec<HashMap<String, usize>>, next_local_slot: usize,
+    top_escaped: std::collections::HashSet<String>,
 }
 
 impl Compiler {
@@ -21,6 +31,7 @@ impl Compiler {
             functions: Vec::new(), classes: Vec::new(), sets: Vec::new(), events: Vec::new(),
             entry_func: None, next_site_id: 0, loop_stack: Vec::new(), current_scope_depth: 0,
             in_fast_fn: false, labeled_depth: 0, local_scopes: Vec::new(), next_local_slot: 0,
+            top_escaped: std::collections::HashSet::new(),
         }
     }
 
@@ -51,6 +62,13 @@ impl Compiler {
 
     pub fn compile(mut self, program: &Program) -> Result<CompiledModule, SpadeError> {
         let mut top_level = Chunk::new();
+        let top_use_fast = !has_dynamic_top_features(&program.statements);
+        self.top_escaped = if top_use_fast { collect_top_escaped(&program.statements) } else { std::collections::HashSet::new() };
+        self.in_fast_fn = top_use_fast;
+        if top_use_fast {
+            self.local_scopes.push(HashMap::new());
+            self.next_local_slot = 0;
+        }
         self.compile_stmt_list(&program.statements, &mut top_level)?;
         top_level.emit(OpCode::Halt, 0, 0);
         Ok(CompiledModule { top_level: Arc::new(top_level), entry_func: self.entry_func, functions: self.functions, classes: self.classes, sets: self.sets, events: self.events })
@@ -80,8 +98,34 @@ impl Compiler {
         None
     }
 
+    fn block_has_top_decl(stmts: &[Stmt]) -> bool {
+        for s in stmts {
+            match s {
+                Stmt::VarDecl { .. } | Stmt::AttemptHandle { .. } | Stmt::LabelAssign { .. }
+                | Stmt::UnpackVarDecl { .. } | Stmt::ForIn { .. } | Stmt::DefineFn(_)
+                | Stmt::ClassDecl { .. } | Stmt::SetDecl { .. } | Stmt::EventDecl { .. }
+                | Stmt::NodeFigDecl(_) | Stmt::BracketDef { .. } | Stmt::DeclareRename { .. }
+                | Stmt::GetImport { .. } | Stmt::ApiImport { .. } => return true,
+                Stmt::If { branches, else_branch, label, .. } => {
+                    if label.is_some() { return true; }
+                    if branches.iter().any(|(_, b)| Self::block_has_top_decl(b)) { return true; }
+                    if let Some(eb) = else_branch && Self::block_has_top_decl(eb) { return true; }
+                }
+                Stmt::While { body, label, .. } | Stmt::Loop { body, label, .. } => {
+                    if label.is_some() || Self::block_has_top_decl(body) { return true; }
+                }
+                Stmt::BracketBlockCall { block, .. } => {
+                    if Self::block_has_top_decl(block) { return true; }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
     fn block_needs_scope(&self, stmts: &[Stmt], label: &Option<String>) -> bool {
-        if label.is_some() || !self.in_fast_fn || self.labeled_depth > 0 { return true; }
+        if label.is_some() || self.labeled_depth > 0 { return true; }
+        if !self.in_fast_fn { return Self::block_has_top_decl(stmts); }
         for s in stmts {
             if matches!(s,
                 Stmt::VarDecl { visibility: Visibility::Private | Visibility::Public | Visibility::Global, .. }
@@ -129,7 +173,7 @@ impl Compiler {
                         None => { let c = chunk.add_const(Constant::Null); chunk.emit(OpCode::LoadConst(c), span.line, span.col); }
                     },
                 }
-                if self.in_fast_fn && self.labeled_depth == 0 && *visibility == Visibility::Default && label.is_none() {
+                if self.in_fast_fn && self.labeled_depth == 0 && *visibility == Visibility::Default && label.is_none() && !self.top_escaped.contains(name) {
                     let slot = if let Some(&existing) = self.local_scopes.last().and_then(|m| m.get(name)) {
                         existing
                     } else {
@@ -373,6 +417,7 @@ impl Compiler {
                 for (expr, body) in cases {
                     let mut ec = Chunk::new();
                     let saved_fast = self.in_fast_fn;
+                    let saved_scopes = std::mem::take(&mut self.local_scopes);
                     self.in_fast_fn = false;
                     self.compile_expr(expr, &mut ec)?;
                     ec.emit(OpCode::Return(None), expr.span().line, expr.span().col);
@@ -380,6 +425,7 @@ impl Compiler {
                     let mut bc = Chunk::new();
                     self.compile_stmt_list(body, &mut bc)?;
                     self.in_fast_fn = saved_fast;
+                    self.local_scopes = saved_scopes;
                     let nc = bc.add_const(Constant::Null);
                     bc.emit(OpCode::LoadConst(nc), span.line, span.col);
                     bc.emit(OpCode::Return(None), span.line, span.col);
@@ -455,10 +501,12 @@ impl Compiler {
             }
             Stmt::BracketBlockCall { callee, args, block, span } => {
                 let saved_fast = self.in_fast_fn;
+                let saved_scopes = std::mem::take(&mut self.local_scopes);
                 self.in_fast_fn = false;
                 let mut blk_chunk = Chunk::new();
                 for s in block { self.compile_stmt(s, &mut blk_chunk)?; }
                 self.in_fast_fn = saved_fast;
+                self.local_scopes = saved_scopes;
                 let nc = blk_chunk.add_const(Constant::Null);
                 blk_chunk.emit(OpCode::LoadConst(nc), span.line, span.col);
                 blk_chunk.emit(OpCode::Return(None), span.line, span.col);
@@ -510,10 +558,12 @@ impl Compiler {
             Stmt::EventDecl { visibility, name, body, span , attributes: _} => {
                 let _ = visibility;
                 let saved_fast = self.in_fast_fn;
+                let saved_scopes = std::mem::take(&mut self.local_scopes);
                 self.in_fast_fn = false;
                 let mut ev_chunk = Chunk::new();
                 self.compile_stmt_list(body, &mut ev_chunk)?;
                 self.in_fast_fn = saved_fast;
+                self.local_scopes = saved_scopes;
                 let nc = ev_chunk.add_const(Constant::Null);
                 ev_chunk.emit(OpCode::LoadConst(nc), span.line, span.col);
                 ev_chunk.emit(OpCode::Return(None), span.line, span.col);
@@ -555,6 +605,7 @@ impl Compiler {
         let saved_labeled = self.labeled_depth;
         let saved_scopes = std::mem::take(&mut self.local_scopes);
         let saved_next_slot = self.next_local_slot;
+        let saved_top_escaped = std::mem::take(&mut self.top_escaped);
 
         self.current_scope_depth = 0; self.labeled_depth = 0;
         let use_fast = decl.label.is_none() && decl.subfunctions.is_empty();
@@ -595,7 +646,7 @@ impl Compiler {
         let num_locals = if use_fast { self.next_local_slot } else { 0 };
         self.loop_stack = saved_loops; self.current_scope_depth = saved_depth;
         self.in_fast_fn = saved_fast; self.labeled_depth = saved_labeled;
-        self.local_scopes = saved_scopes; self.next_local_slot = saved_next_slot;
+        self.local_scopes = saved_scopes; self.next_local_slot = saved_next_slot; self.top_escaped = saved_top_escaped;
 
         let idx = self.functions.len();
         self.functions.push(FunctionProto {
@@ -991,4 +1042,216 @@ fn compile_nodefig_to_fn(nf: &NodeFigDef) -> FnDecl {
     let ret_dic = Expr::DicLit(vec![(Expr::Str("output".into(), sp), Expr::DicLit(out_entries, sp))], sp);
     body.push(Stmt::Return { value: Some(ret_dic), ret_type: None, span: sp });
     FnDecl { visibility: nf.visibility, name: nf.name.clone(), params: nf.inputs.iter().map(|s| ParamSpec::Positional(s.clone())).collect(), body, subfunctions: Vec::new(), label: None, span: sp , attributes: Vec::new()}
+}
+
+
+fn has_dynamic_top_features(stmts: &[Stmt]) -> bool {
+    for s in stmts {
+        match s {
+            Stmt::GotoLine { .. } | Stmt::LabelAssign { .. } | Stmt::DeclareRename { .. }
+            | Stmt::ApiImport { .. } | Stmt::BracketDef { .. } | Stmt::NodeFigDecl(_)
+            | Stmt::ProgramInit { .. } => return true,
+            Stmt::GetImport { module, .. } => {
+                if !module.starts_with("ss.") { return true; }
+            }
+            Stmt::If { branches, else_branch, label, .. } => {
+                if label.is_some() { return true; }
+                if branches.iter().any(|(_, b)| has_dynamic_top_features(b)) { return true; }
+                if let Some(eb) = else_branch && has_dynamic_top_features(eb) { return true; }
+            }
+            Stmt::While { body, label, .. } | Stmt::Loop { body, label, .. } | Stmt::ForIn { body, label, .. } => {
+                if label.is_some() || has_dynamic_top_features(body) { return true; }
+            }
+            Stmt::AttemptHandle { try_body, handle_body, .. } => {
+                if has_dynamic_top_features(try_body) || has_dynamic_top_features(handle_body) { return true; }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn collect_expr_names(e: &Expr, out: &mut std::collections::HashSet<String>) {
+    match e {
+        Expr::Ident(n, _) => { out.insert(n.clone()); }
+        Expr::Spread { expr, .. } | Expr::Unary { expr, .. } | Expr::Dbg { expr, .. }
+        | Expr::Cast { expr, .. } | Expr::TypeOf(expr, _) => collect_expr_names(expr, out),
+        Expr::Lambda { param, body, .. } => { out.insert(param.clone()); collect_expr_names(body, out); }
+        Expr::ListLit(items, _) => for it in items { collect_expr_names(it, out); },
+        Expr::DicLit(pairs, _) => for (k, v) in pairs { collect_expr_names(k, out); collect_expr_names(v, out); },
+        Expr::FString(parts, _) => for p in parts {
+            if let FStrPart::Interp(ex) = p { collect_expr_names(ex, out); }
+        },
+        Expr::Binary { left, right, .. } | Expr::NullCoalesce { left, right, .. } => {
+            collect_expr_names(left, out); collect_expr_names(right, out);
+        }
+        Expr::Member { object, .. } | Expr::SafeMember { object, .. } => collect_expr_names(object, out),
+        Expr::Ternary { cond, then_expr, else_expr, .. } => {
+            collect_expr_names(cond, out); collect_expr_names(then_expr, out); collect_expr_names(else_expr, out);
+        }
+        Expr::Match { scrutinee, arms, .. } => {
+            collect_expr_names(scrutinee, out);
+            for (pat, body) in arms {
+                if let Some(pe) = pat { collect_expr_names(pe, out); }
+                collect_expr_names(body, out);
+            }
+        }
+        Expr::BracketCall { callee, args, .. } => {
+            collect_expr_names(callee, out);
+            for a in args {
+                match a { CallArg::Positional(ex) | CallArg::Named { value: ex, .. } => collect_expr_names(ex, out), }
+            }
+        }
+        Expr::FileOp { args, .. } => for a in args { collect_expr_names(&a.value, out); },
+        Expr::Random { min, max, seed, .. } => {
+            collect_expr_names(min, out); collect_expr_names(max, out);
+            if let Some(se) = seed { collect_expr_names(se, out); }
+        }
+        Expr::TimerRead { id, .. } | Expr::TimerCmd { id, .. } | Expr::KeyQuery { key: id, .. } => collect_expr_names(id, out),
+        Expr::FindExpr { needle, haystack, .. } => { collect_expr_names(needle, out); collect_expr_names(haystack, out); }
+        Expr::SeparateExpr { target, start, end, .. } => {
+            collect_expr_names(target, out); collect_expr_names(start, out); collect_expr_names(end, out);
+        }
+        Expr::RangeExpr { start, end, .. } => { collect_expr_names(start, out); collect_expr_names(end, out); }
+        _ => {}
+    }
+}
+
+fn collect_stmt_names(s: &Stmt, out: &mut std::collections::HashSet<String>) {
+    match s {
+        Stmt::VarDecl { name, init, .. } => { out.insert(name.clone()); if let Some(e) = init { collect_expr_names(e, out); } }
+        Stmt::LockVar { name, .. } => { out.insert(name.clone()); }
+        Stmt::Assign { target, value, .. } => {
+            match target {
+                AssignTarget::Var(n) => { out.insert(n.clone()); }
+                AssignTarget::Field { object, .. } => collect_expr_names(object, out),
+                AssignTarget::Index { object, index } => { collect_expr_names(object, out); collect_expr_names(index, out); }
+            }
+            collect_expr_names(value, out);
+        }
+        Stmt::If { branches, else_branch, .. } => {
+            for (c, b) in branches {
+                if let Some(ce) = c { collect_expr_names(ce, out); }
+                for bs in b { collect_stmt_names(bs, out); }
+            }
+            if let Some(eb) = else_branch { for bs in eb { collect_stmt_names(bs, out); } }
+        }
+        Stmt::While { cond, body, .. } => { collect_expr_names(cond, out); for bs in body { collect_stmt_names(bs, out); } }
+        Stmt::Loop { count, body, .. } => { collect_expr_names(count, out); for bs in body { collect_stmt_names(bs, out); } }
+        Stmt::ForIn { var_name, iterable, body, .. } => {
+            out.insert(var_name.clone()); collect_expr_names(iterable, out);
+            for bs in body { collect_stmt_names(bs, out); }
+        }
+        Stmt::UnpackVarDecl { names, init, .. } => { for n in names { out.insert(n.clone()); } collect_expr_names(init, out); }
+        Stmt::Assert { cond, msg, .. } => { collect_expr_names(cond, out); if let Some(m) = msg { collect_expr_names(m, out); } }
+        Stmt::Return { value, .. } => { if let Some(v) = value { collect_expr_names(v, out); } }
+        Stmt::AttemptHandle { try_body, err_var, handle_body, .. } => {
+            out.insert(err_var.clone());
+            for bs in try_body { collect_stmt_names(bs, out); }
+            for bs in handle_body { collect_stmt_names(bs, out); }
+        }
+        Stmt::ExprStmt { expr, .. } => collect_expr_names(expr, out),
+        Stmt::BracketBlockCall { callee, args, block, .. } => {
+            collect_expr_names(callee, out);
+            for a in args { match a { CallArg::Positional(ex) | CallArg::Named { value: ex, .. } => collect_expr_names(ex, out), } }
+            for bs in block { collect_stmt_names(bs, out); }
+        }
+        Stmt::DefineFn(d) => {
+            for bs in &d.body { collect_stmt_names(bs, out); }
+            for sf in &d.subfunctions { for bs in &sf.body { collect_stmt_names(bs, out); } }
+        }
+        Stmt::ClassDecl { methods, .. } => {
+            for m in methods { for bs in &m.body { collect_stmt_names(bs, out); } }
+        }
+        Stmt::SetDecl { cases, .. } => {
+            for (e, b) in cases { collect_expr_names(e, out); for bs in b { collect_stmt_names(bs, out); } }
+        }
+        Stmt::EventDecl { body, .. } | Stmt::ProgramInit { body, .. } | Stmt::BracketDef { body, .. } => {
+            for bs in body { collect_stmt_names(bs, out); }
+        }
+        Stmt::RunEvent { name, .. } => { out.insert(name.clone()); }
+        _ => {}
+    }
+}
+
+fn collect_local_decls(stmts: &[Stmt], locals: &mut std::collections::HashSet<String>) {
+    for s in stmts {
+        match s {
+            Stmt::VarDecl { name, .. } => { locals.insert(name.clone()); }
+            Stmt::UnpackVarDecl { names, .. } => { for n in names { locals.insert(n.clone()); } }
+            Stmt::ForIn { var_name, body, .. } => { locals.insert(var_name.clone()); collect_local_decls(body, locals); }
+            Stmt::If { branches, else_branch, .. } => {
+                for (_, b) in branches { collect_local_decls(b, locals); }
+                if let Some(eb) = else_branch { collect_local_decls(eb, locals); }
+            }
+            Stmt::While { body, .. } | Stmt::Loop { body, .. } => collect_local_decls(body, locals),
+            Stmt::AttemptHandle { try_body, err_var, handle_body, .. } => {
+                locals.insert(err_var.clone());
+                collect_local_decls(try_body, locals);
+                collect_local_decls(handle_body, locals);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_fn_free_vars(params: &[ParamSpec], body: &[Stmt], sub_bodies: &[&[Stmt]], out: &mut std::collections::HashSet<String>) {
+    let mut locals = std::collections::HashSet::new();
+    for p in params {
+        let pn = match p { ParamSpec::Positional(s) => s, ParamSpec::NamedAlias { local_name, .. } => local_name };
+        locals.insert(pn.clone());
+    }
+    collect_local_decls(body, &mut locals);
+    for sb in sub_bodies { collect_local_decls(sb, &mut locals); }
+
+    let mut used = std::collections::HashSet::new();
+    for bs in body { collect_stmt_names(bs, &mut used); }
+    for sb in sub_bodies { for bs in *sb { collect_stmt_names(bs, &mut used); } }
+    for name in used {
+        if !locals.contains(&name) {
+            out.insert(name);
+        }
+    }
+}
+
+fn collect_top_escaped(stmts: &[Stmt]) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    for s in stmts {
+        match s {
+            Stmt::DefineFn(d) => {
+                out.insert(d.name.clone());
+                let subs: Vec<&[Stmt]> = d.subfunctions.iter().map(|sf| sf.body.as_slice()).collect();
+                collect_fn_free_vars(&d.params, &d.body, &subs, &mut out);
+            }
+            Stmt::ClassDecl { name, params, methods, .. } => {
+                out.insert(name.clone());
+                let cparams: Vec<ParamSpec> = params.iter().map(|s| ParamSpec::Positional(s.clone())).collect();
+                for m in methods {
+                    let mut all_p = cparams.clone();
+                    all_p.extend(m.params.iter().cloned());
+                    collect_fn_free_vars(&all_p, &m.body, &[], &mut out);
+                }
+            }
+            Stmt::SetDecl { name, cases, .. } => {
+                out.insert(name.clone());
+                for (e, b) in cases { collect_expr_names(e, &mut out); for bs in b { collect_stmt_names(bs, &mut out); } }
+            }
+            Stmt::EventDecl { name, body, .. } => {
+                out.insert(name.clone());
+                for bs in body { collect_stmt_names(bs, &mut out); }
+            }
+            Stmt::BracketBlockCall { block, .. } => {
+                for bs in block { collect_stmt_names(bs, &mut out); }
+            }
+            Stmt::If { branches, else_branch, .. } => {
+                for (_, b) in branches { out.extend(collect_top_escaped(b)); }
+                if let Some(eb) = else_branch { out.extend(collect_top_escaped(eb)); }
+            }
+            Stmt::While { body, .. } | Stmt::Loop { body, .. } => {
+                out.extend(collect_top_escaped(body));
+            }
+            _ => {}
+        }
+    }
+    out
 }

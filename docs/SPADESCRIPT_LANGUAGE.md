@@ -511,3 +511,42 @@ Automatically generated and updated whenever SpadeScript finishes compiling.
 - **Syntax:** `define f[arr] { ... }`
 - **Easy explanation:** Performs f in the SpadeScript runtime/language.
 
+
+## Added Functions
+
+### `iabs`
+
+- **Category:** Script Function
+- **Syntax:** `define iabs[v] { ... }`
+- **Easy explanation:** Performs iabs in the SpadeScript runtime/language.
+
+### `imax`
+
+- **Category:** Script Function
+- **Syntax:** `define imax[a, b] { ... }`
+- **Easy explanation:** Performs imax in the SpadeScript runtime/language.
+
+### `make_sort_data`
+
+- **Category:** Script Function
+- **Syntax:** `define make_sort_data[n] { ... }`
+- **Easy explanation:** --- 1. Sort suite (Lehmer RNG: exact in 53-bit float & 64-bit int) ---
+
+### `qpart`
+
+- **Category:** Script Function
+- **Syntax:** `define qpart[arr, lo, hi] { ... }`
+- **Easy explanation:** Performs qpart in the SpadeScript runtime/language.
+
+### `qrec`
+
+- **Category:** Script Function
+- **Syntax:** `define qrec[arr, lo, hi] { ... }`
+- **Easy explanation:** Performs qrec in the SpadeScript runtime/language.
+
+### `sort_hash`
+
+- **Category:** Script Function
+- **Syntax:** `define sort_hash[arr] { ... }`
+- **Easy explanation:** Performs sort hash in the SpadeScript runtime/language.
+

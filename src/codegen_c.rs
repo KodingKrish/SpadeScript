@@ -1,3 +1,12 @@
+// ============================================================================
+// Core Rules of SpadeScript (see src/lib.rs):
+//   1. Simple when you want it, complex when you want it (Never Need)
+//   2. Set and forget
+//   3. Simplicity, understanding, and flexibility matter more
+//   4. Fits everywhere, light, yet EXTREMELY fast
+//   5. More forgiving than HTML
+// ============================================================================
+
 use crate::ast::*;
 use crate::lexer::Lexer;
 use crate::parser::Parser;
@@ -158,6 +167,34 @@ static inline void ss_list_push(SSList *l, SSVal val) {
     l->items[l->len++] = val;
 }
 
+typedef struct { int64_t *items; size_t len; size_t cap; } SSIntList;
+static inline SSIntList ss_ilist_new(size_t cap) {
+    SSIntList l; l.len = 0; l.cap = cap > 16 ? cap : 16;
+    l.items = (int64_t *)malloc(l.cap * sizeof(int64_t));
+    return l;
+}
+static inline void ss_ilist_push(SSIntList *l, int64_t val) {
+    if (__builtin_expect(l->len >= l->cap, 0)) {
+        l->cap *= 2;
+        l->items = (int64_t *)realloc(l->items, l->cap * sizeof(int64_t));
+    }
+    l->items[l->len++] = val;
+}
+static inline int64_t ss_ilist_get(const SSIntList *l, int64_t idx) {
+    if (__builtin_expect((uint64_t)idx >= (uint64_t)l->len, 0)) {
+        if (idx < 0) idx += (int64_t)l->len;
+        if ((uint64_t)idx >= (uint64_t)l->len) ss_throw("List index out of bounds");
+    }
+    return l->items[idx];
+}
+static inline void ss_ilist_set(SSIntList *l, int64_t idx, int64_t val) {
+    if (__builtin_expect((uint64_t)idx >= (uint64_t)l->len, 0)) {
+        if (idx < 0) idx += (int64_t)l->len;
+        if ((uint64_t)idx >= (uint64_t)l->len) ss_throw("List index out of bounds");
+    }
+    l->items[idx] = val;
+}
+
 static inline uint64_t ss_dic_hash(const char *s, size_t n) {
     uint64_t h = 14695981039346656037ULL;
     for (size_t i = 0; i < n; i++) { h ^= (unsigned char)s[i]; h *= 1099511628211ULL; }
@@ -223,6 +260,11 @@ static SSVal ss_dic_get(SSDic *d, const char *k) {
     }
     ss_throw("Dictionary key not found");
     return ss_null();
+}
+static void ss_dic_merge(SSDic *dst, SSDic *src) {
+    for (size_t i = 0; i < src->len; i++) {
+        ss_dic_set(dst, src->keys[i], src->vals[i]);
+    }
 }
 
 static inline bool ss_truthy(SSVal v) {
@@ -736,6 +778,8 @@ struct CCodegen {
     tmp_id: usize,
     local_scopes: Vec<HashSet<String>>,
     unboxed_ints: HashSet<String>,
+    unboxed_floats: HashSet<String>,
+    int_lists: HashSet<String>,
     str_builders: HashSet<String>,
     locked_vars: HashSet<String>,
 }
@@ -755,6 +799,8 @@ impl CCodegen {
             tmp_id: 0,
             local_scopes: Vec::new(),
             unboxed_ints: HashSet::new(),
+            unboxed_floats: HashSet::new(),
+            int_lists: HashSet::new(),
             str_builders: HashSet::new(),
             locked_vars: HashSet::new(),
         }
@@ -843,7 +889,21 @@ impl CCodegen {
 
         let mut banned_top = HashSet::new();
         for d in &fn_decls {
-            for s in &d.body { mark_stmt_all_idents(s, &mut banned_top); }
+            let mut fn_owned = HashSet::new();
+            for p in &d.params {
+                let pn = match p { ParamSpec::Positional(s) => s, ParamSpec::NamedAlias { local_name, .. } => local_name };
+                fn_owned.insert(pn.clone());
+            }
+            let mut dc = HashMap::new();
+            collect_all_decl_counts(&d.body, &mut dc);
+            for k in dc.keys() { fn_owned.insert(k.clone()); }
+            let mut fn_refs = HashSet::new();
+            for s in &d.body { mark_stmt_all_idents(s, &mut fn_refs); }
+            for id in fn_refs {
+                if !fn_owned.contains(&id) {
+                    banned_top.insert(id);
+                }
+            }
         }
         for (_, cases) in &set_decls {
             for (e, body) in cases {
@@ -857,10 +917,28 @@ impl CCodegen {
         if let Some(ref init) = init_decl {
             for s in &init.body { mark_stmt_all_idents(s, &mut banned_top); }
         }
-        let top_str_builders = infer_str_builders(&top_stmts, &banned_top);
+        let mut top_decl_counts: HashMap<String, usize> = HashMap::new();
+        let mut top_all_banned = banned_top.clone();
+        collect_decl_counts(&top_stmts, &mut top_decl_counts, &mut top_all_banned);
+        let mut top_local_vars: HashSet<String> = HashSet::new();
+        for s in &top_stmts {
+            if let Stmt::VarDecl { name, .. } = s
+                && !banned_top.contains(name)
+                && top_decl_counts.get(name).copied().unwrap_or(0) == 1
+            {
+                top_local_vars.insert(name.clone());
+            }
+        }
+        let escaped_globals: HashSet<String> = self.globals.difference(&top_local_vars).cloned().collect();
+        let top_str_builders = infer_str_builders(&top_stmts, &escaped_globals);
+        let (top_ints, top_int_lists) = infer_unboxed_ints_and_lists(&top_stmts, &[], &escaped_globals);
+        let mut top_float_banned = escaped_globals.clone();
+        top_float_banned.extend(top_ints.iter().cloned());
+        top_float_banned.extend(top_int_lists.iter().cloned());
+        let top_floats = infer_unboxed_floats(&top_stmts, &[], &top_float_banned);
 
         let _ = writeln!(self.out, "{C_RUNTIME_PREAMBLE}");
-        for g in &self.globals {
+        for g in &escaped_globals {
             let _ = writeln!(self.out, "static SSVal v_{g};");
             if top_str_builders.contains(g) {
                 let _ = writeln!(self.out, "static size_t v_{g}_cap = 0;");
@@ -900,10 +978,16 @@ impl CCodegen {
         let _ = writeln!(self.out, "static void ss_top_level(void) {{");
         let _ = writeln!(self.out, "  v_pi = ss_float({:.17});", std::f64::consts::PI);
         let _ = writeln!(self.out, "  v_e = ss_float({:.17});", std::f64::consts::E);
+        self.unboxed_ints = top_ints;
+        self.unboxed_floats = top_floats;
+        self.int_lists = top_int_lists;
         self.str_builders = top_str_builders;
-        self.local_scopes.push(self.globals.clone());
+        self.local_scopes.push(escaped_globals);
         for s in &top_stmts { self.emit_stmt(s, 2)?; }
         self.local_scopes.pop();
+        self.unboxed_ints.clear();
+        self.unboxed_floats.clear();
+        self.int_lists.clear();
         self.str_builders.clear();
         let _ = writeln!(self.out, "}}");
 
@@ -977,20 +1061,34 @@ impl CCodegen {
             scope.insert(n.clone());
         }
         let saved_unboxed = std::mem::take(&mut self.unboxed_ints);
+        let saved_floats = std::mem::take(&mut self.unboxed_floats);
+        let saved_int_lists = std::mem::take(&mut self.int_lists);
         let saved_str_builders = std::mem::take(&mut self.str_builders);
-        self.unboxed_ints = infer_unboxed_ints(&d.body, &d.params, &self.globals);
+        let (fn_ints, fn_int_lists) = infer_unboxed_ints_and_lists(&d.body, &d.params, &self.globals);
+        let mut fn_fbanned = self.globals.clone();
+        fn_fbanned.extend(fn_ints.iter().cloned());
+        fn_fbanned.extend(fn_int_lists.iter().cloned());
+        self.unboxed_floats = infer_unboxed_floats(&d.body, &d.params, &fn_fbanned);
+        self.unboxed_ints = fn_ints;
+        self.int_lists = fn_int_lists;
         self.str_builders = infer_str_builders_fn(&d.body, &d.params, &self.globals);
         self.local_scopes.push(scope);
         for s in &d.body { self.emit_stmt(s, 2)?; }
         self.local_scopes.pop();
         self.unboxed_ints = saved_unboxed;
+        self.unboxed_floats = saved_floats;
+        self.int_lists = saved_int_lists;
         self.str_builders = saved_str_builders;
         let _ = writeln!(self.out, "  ss_call_depth--;\n  return ss_null();\n}}");
         Ok(())
     }
 
     fn is_int_expr(&self, expr: &Expr) -> bool {
-        is_int_expr_with(expr, &self.unboxed_ints)
+        is_int_expr_with(expr, &self.unboxed_ints, &self.int_lists)
+    }
+
+    fn is_float_expr(&self, expr: &Expr) -> bool {
+        is_float_expr_with(expr, &self.unboxed_floats, &self.unboxed_ints, &self.int_lists)
     }
 
     fn emit_int_expr(&mut self, expr: &Expr) -> Result<String, SpadeError> {
@@ -1011,19 +1109,101 @@ impl CCodegen {
                     _ => unreachable!(),
                 }
             }
-            Expr::Cast { expr, target: ValueType::Int, .. } => format!("ss_cast_int_i({})", self.emit_expr(expr)?),
+            Expr::Cast { expr, target: ValueType::Int, .. } => {
+                if self.is_float_expr(expr) {
+                    format!("((int64_t)({}))", self.emit_float_expr(expr)?)
+                } else {
+                    format!("ss_cast_int_i({})", self.emit_expr(expr)?)
+                }
+            }
             Expr::BracketCall { callee, args, .. }
                 if matches!(callee.as_ref(), Expr::Ident(n, _) if n == "len") && args.len() == 1 =>
             {
-                let a0 = match &args[0] { CallArg::Positional(e) | CallArg::Named { value: e, .. } => self.emit_expr(e)? };
-                format!("ss_len_i({a0})")
+                let inner = match &args[0] { CallArg::Positional(e) | CallArg::Named { value: e, .. } => e };
+                if let Expr::Ident(ln, _) = inner && self.int_lists.contains(ln) {
+                    format!("((int64_t)v_{ln}.len)")
+                } else {
+                    let a0 = self.emit_expr(inner)?;
+                    format!("ss_len_i({a0})")
+                }
+            }
+            Expr::BracketCall { callee, args, .. }
+                if matches!(callee.as_ref(), Expr::Member { object, field, .. } if matches!(object.as_ref(), Expr::Ident(ln, _) if self.int_lists.contains(ln)) && matches!(field.as_str(), "len" | "Len" | "length" | "Count")) && args.is_empty() =>
+            {
+                if let Expr::Member { object, .. } = callee.as_ref() && let Expr::Ident(ln, _) = object.as_ref() {
+                    format!("((int64_t)v_{ln}.len)")
+                } else {
+                    unreachable!()
+                }
+            }
+            Expr::BracketCall { callee, args, .. }
+                if args.len() == 1
+                    && let Expr::Ident(ln, _) = callee.as_ref()
+                    && self.int_lists.contains(ln)
+                    && let CallArg::Positional(idx_e) = &args[0] =>
+            {
+                let idx_i = self.emit_int_expr(idx_e)?;
+                format!("ss_ilist_get(&v_{ln}, {idx_i})")
+            }
+            Expr::Ternary { cond, then_expr, else_expr, .. } => {
+                let cc = self.emit_cond_bool(cond)?;
+                let te = self.emit_int_expr(then_expr)?;
+                let ee = self.emit_int_expr(else_expr)?;
+                format!("(({cc}) ? ({te}) : ({ee}))")
             }
             other => format!("({}).as.i", self.emit_expr(other)?),
         })
     }
 
+    fn emit_float_expr(&mut self, expr: &Expr) -> Result<String, SpadeError> {
+        Ok(match expr {
+            Expr::Float(v, _) => format!("{v:?}"),
+            Expr::Int(v, _) => format!("({v}LL * 1.0)"),
+            Expr::TypeDefault(ValueType::Float, _) => "0.0".to_string(),
+            Expr::Ident(n, _) if self.unboxed_floats.contains(n) => format!("v_{n}"),
+            Expr::Ident(n, _) if self.unboxed_ints.contains(n) => format!("((double)v_{n})"),
+            Expr::Unary { op: UnaryOp::Neg, expr, .. } => format!("(-({}))", self.emit_float_expr(expr)?),
+            Expr::Binary { left, op, right, .. } => {
+                let l = if self.is_float_expr(left) { self.emit_float_expr(left)? } else { format!("((double)({}))", self.emit_int_expr(left)?) };
+                let r = if self.is_float_expr(right) { self.emit_float_expr(right)? } else { format!("((double)({}))", self.emit_int_expr(right)?) };
+                match op {
+                    BinaryOp::Add => format!("({l} + {r})"),
+                    BinaryOp::Sub => format!("({l} - {r})"),
+                    BinaryOp::Mul => format!("({l} * {r})"),
+                    BinaryOp::Div => format!("({l} / {r})"),
+                    BinaryOp::Mod => format!("fmod({l}, {r})"),
+                    _ => unreachable!(),
+                }
+            }
+            Expr::Cast { expr, target: ValueType::Float, .. } => {
+                if self.is_int_expr(expr) {
+                    format!("((double)({}))", self.emit_int_expr(expr)?)
+                } else {
+                    format!("ss_cast_float({}).as.f", self.emit_expr(expr)?)
+                }
+            }
+            Expr::Ternary { cond, then_expr, else_expr, .. } => {
+                let cc = self.emit_cond_bool(cond)?;
+                let te = self.emit_float_expr(then_expr)?;
+                let ee = self.emit_float_expr(else_expr)?;
+                format!("(({cc}) ? ({te}) : ({ee}))")
+            }
+            other if self.is_int_expr(other) => format!("((double)({}))", self.emit_int_expr(other)?),
+            other => format!("({}).as.f", self.emit_expr(other)?),
+        })
+    }
+
     fn emit_cond_bool(&mut self, expr: &Expr) -> Result<String, SpadeError> {
+        if let Expr::Unary { op: UnaryOp::Not, expr: inner, .. } = expr {
+            return Ok(format!("(!({}))", self.emit_cond_bool(inner)?));
+        }
         if let Expr::Binary { left, op, right, .. } = expr {
+            if *op == BinaryOp::And {
+                return Ok(format!("(({}) && ({}))", self.emit_cond_bool(left)?, self.emit_cond_bool(right)?));
+            }
+            if *op == BinaryOp::Or {
+                return Ok(format!("(({}) || ({}))", self.emit_cond_bool(left)?, self.emit_cond_bool(right)?));
+            }
             if self.is_int_expr(left) && self.is_int_expr(right) {
                 let cop = match op {
                     BinaryOp::Lt => Some("<"), BinaryOp::Gt => Some(">"),
@@ -1033,6 +1213,21 @@ impl CCodegen {
                 };
                 if let Some(c) = cop {
                     return Ok(format!("({} {c} {})", self.emit_int_expr(left)?, self.emit_int_expr(right)?));
+                }
+            }
+            if (self.is_float_expr(left) && (self.is_float_expr(right) || self.is_int_expr(right)))
+                || (self.is_int_expr(left) && self.is_float_expr(right))
+            {
+                let cop = match op {
+                    BinaryOp::Lt => Some("<"), BinaryOp::Gt => Some(">"),
+                    BinaryOp::Lte => Some("<="), BinaryOp::Gte => Some(">="),
+                    BinaryOp::Eq => Some("=="), BinaryOp::Neq => Some("!="),
+                    _ => None,
+                };
+                if let Some(c) = cop {
+                    let l = self.emit_float_expr(left)?;
+                    let r = self.emit_float_expr(right)?;
+                    return Ok(format!("({l} {c} {r})"));
                 }
             }
             let fname = match op {
@@ -1055,7 +1250,10 @@ impl CCodegen {
     fn emit_stmt(&mut self, stmt: &Stmt, indent: usize) -> Result<(), SpadeError> {
         let pad = " ".repeat(indent);
         match stmt {
-            Stmt::VarDecl { name, forced_type, init, .. } => {
+            Stmt::VarDecl { name, locked, forced_type, init, .. } => {
+                if *locked {
+                    self.locked_vars.insert(name.clone());
+                }
                 if self.unboxed_ints.contains(name) {
                     let rhs = match init {
                         Some(e) => self.emit_int_expr(e)?,
@@ -1066,6 +1264,35 @@ impl CCodegen {
                     } else {
                         if let Some(top) = self.local_scopes.last_mut() { top.insert(name.clone()); }
                         let _ = writeln!(self.out, "{pad}int64_t v_{name} = {rhs};");
+                    }
+                    return Ok(());
+                }
+                if self.unboxed_floats.contains(name) {
+                    let rhs = match init {
+                        Some(e) => self.emit_float_expr(e)?,
+                        None => "0.0".to_string(),
+                    };
+                    if self.is_declared_local(name) {
+                        let _ = writeln!(self.out, "{pad}v_{name} = {rhs};");
+                    } else {
+                        if let Some(top) = self.local_scopes.last_mut() { top.insert(name.clone()); }
+                        let _ = writeln!(self.out, "{pad}double v_{name} = {rhs};");
+                    }
+                    return Ok(());
+                }
+                if self.int_lists.contains(name) {
+                    let cap = match init { Some(Expr::ListLit(items, _)) => items.len().max(16), _ => 16 };
+                    if self.is_declared_local(name) {
+                        let _ = writeln!(self.out, "{pad}v_{name} = ss_ilist_new({cap});");
+                    } else {
+                        if let Some(top) = self.local_scopes.last_mut() { top.insert(name.clone()); }
+                        let _ = writeln!(self.out, "{pad}SSIntList v_{name} = ss_ilist_new({cap});");
+                    }
+                    if let Some(Expr::ListLit(items, _)) = init {
+                        for it in items {
+                            let iv = self.emit_int_expr(it)?;
+                            let _ = writeln!(self.out, "{pad}ss_ilist_push(&v_{name}, {iv});");
+                        }
                     }
                     return Ok(());
                 }
@@ -1113,6 +1340,9 @@ impl CCodegen {
                             let rhs = self.emit_int_expr(value)?;
                             let _ = writeln!(self.out, "{pad}v_{name} = {rhs};");
                         }
+                    } else if self.unboxed_floats.contains(name) {
+                        let rhs = self.emit_float_expr(value)?;
+                        let _ = writeln!(self.out, "{pad}v_{name} = {rhs};");
                     } else if self.str_builders.contains(name) {
                         if let Expr::Binary { left, op: BinaryOp::Add, right, .. } = value
                             && let Expr::Ident(ln, _) = left.as_ref()
@@ -1137,14 +1367,20 @@ impl CCodegen {
                     }
                 }
                 AssignTarget::Index { object, index } => {
-                    let rhs = self.emit_expr(value)?;
-                    let o = self.emit_expr(object)?;
-                    if self.is_int_expr(index) {
+                    if let Expr::Ident(ln, _) = object && self.int_lists.contains(ln) {
                         let idx = self.emit_int_expr(index)?;
-                        let _ = writeln!(self.out, "{pad}ss_set_index_i({o}, {idx}, {rhs});");
+                        let rhs = self.emit_int_expr(value)?;
+                        let _ = writeln!(self.out, "{pad}ss_ilist_set(&v_{ln}, {idx}, {rhs});");
                     } else {
-                        let idx = self.emit_expr(index)?;
-                        let _ = writeln!(self.out, "{pad}ss_set_index({o}, {idx}, {rhs});");
+                        let rhs = self.emit_expr(value)?;
+                        let o = self.emit_expr(object)?;
+                        if self.is_int_expr(index) {
+                            let idx = self.emit_int_expr(index)?;
+                            let _ = writeln!(self.out, "{pad}ss_set_index_i({o}, {idx}, {rhs});");
+                        } else {
+                            let idx = self.emit_expr(index)?;
+                            let _ = writeln!(self.out, "{pad}ss_set_index({o}, {idx}, {rhs});");
+                        }
                     }
                 }
                 AssignTarget::Field { object, field } => {
@@ -1239,6 +1475,9 @@ impl CCodegen {
         if self.is_int_expr(expr) && !matches!(expr, Expr::Int(_, _) | Expr::TypeDefault(_, _)) {
             return Ok(format!("ss_int({})", self.emit_int_expr(expr)?));
         }
+        if self.is_float_expr(expr) && !matches!(expr, Expr::Float(_, _) | Expr::TypeDefault(_, _)) {
+            return Ok(format!("ss_float({})", self.emit_float_expr(expr)?));
+        }
         Ok(match expr {
             Expr::Int(v, _) => format!("ss_int({v}LL)"),
             Expr::Float(v, _) => format!("ss_float({v:?})"),
@@ -1256,14 +1495,23 @@ impl CCodegen {
             },
             Expr::Ident(name, _) => {
                 if self.unboxed_ints.contains(name) { format!("ss_int(v_{name})") }
+                else if self.unboxed_floats.contains(name) { format!("ss_float(v_{name})") }
                 else { format!("v_{name}") }
             }
             Expr::ListLit(items, _) => {
                 let tid = self.next_tmp();
                 let mut block = format!("({{ SSList *_l{tid} = ss_list_new_cap({}); ", items.len().max(16));
                 for item in items {
-                    let e = self.emit_expr(item)?;
-                    let _ = write!(block, "ss_list_push(_l{tid}, {e}); ");
+                    if let Expr::Spread { expr: inner, .. } = item {
+                        let se = self.emit_expr(inner)?;
+                        let _ = write!(
+                            block,
+                            "{{ SSVal _sp = {se}; if (_sp.tag == SS_LIST) {{ for (size_t _k = 0; _k < _sp.as.list->len; _k++) ss_list_push(_l{tid}, _sp.as.list->items[_k]); }} else {{ ss_throw(\"Spread '...x' in list requires a list\"); }} }} "
+                        );
+                    } else {
+                        let e = self.emit_expr(item)?;
+                        let _ = write!(block, "ss_list_push(_l{tid}, {e}); ");
+                    }
                 }
                 let _ = write!(block, "ss_list_val(_l{tid}); }})");
                 block
@@ -1367,17 +1615,38 @@ impl CCodegen {
                 }
             }
             Expr::BracketCall { callee, args, .. } => {
+                if let Expr::Member { object, field, .. } = callee.as_ref()
+                    && let Expr::Ident(ln, _) = object.as_ref()
+                    && self.int_lists.contains(ln)
+                {
+                    match field.as_str() {
+                        "add" | "append" | "Push" | "Append" => {
+                            let a0 = match args.first() {
+                                Some(CallArg::Positional(e) | CallArg::Named { value: e, .. }) => self.emit_int_expr(e)?,
+                                None => "0LL".into(),
+                            };
+                            return Ok(format!("({{ ss_ilist_push(&v_{ln}, {a0}); ss_null(); }})"));
+                        }
+                        "len" | "Len" | "length" | "Count" => {
+                            return Ok(format!("ss_int((int64_t)v_{ln}.len)"));
+                        }
+                        "clear" | "Clear" => {
+                            return Ok(format!("({{ v_{ln}.len = 0; ss_null(); }})"));
+                        }
+                        _ => {}
+                    }
+                }
                 if let Expr::Member { object, field, .. } = callee.as_ref() {
                     let obj_c = self.emit_expr(object)?;
                     match field.as_str() {
-                        "add" | "append" => {
+                        "add" | "append" | "Push" | "Append" => {
                             let a0 = args.first().map(|a| match a { CallArg::Positional(e) | CallArg::Named { value: e, .. } => self.emit_expr(e) }).transpose()?.unwrap_or_else(|| "ss_null()".into());
-                            return Ok(format!("({{ SSVal _o = {obj_c}; ss_list_push(_o.as.list, {a0}); _o; }})"));
+                            return Ok(format!("({{ SSVal _o = {obj_c}; SSVal _a = {a0}; if (_o.tag == SS_DIC) {{ if (_a.tag == SS_DIC) ss_dic_merge(_o.as.dic, _a.as.dic); else ss_throw(\"dic.add expects a dic\"); }} else if (_o.tag == SS_LIST) {{ ss_list_push(_o.as.list, _a); }} else {{ ss_throw(\"'.add' requires a list or dic\"); }} _o; }})"));
                         }
-                        "len" | "length" => return Ok(format!("ss_len({obj_c})")),
-                        "sort" => return Ok(format!("({{ SSVal _o = {obj_c}; qsort(_o.as.list->items, _o.as.list->len, sizeof(SSVal), ss_cmp_vals); _o; }})")),
-                        "pop" => return Ok(format!("({{ SSVal _o = {obj_c}; _o.as.list->len ? _o.as.list->items[--_o.as.list->len] : ss_null(); }})")),
-                        "clear" => return Ok(format!("({{ ({obj_c}).as.list->len = 0; ss_null(); }})")),
+                        "len" | "Len" | "length" | "Count" => return Ok(format!("ss_len({obj_c})")),
+                        "sort" | "Sort" => return Ok(format!("({{ SSVal _o = {obj_c}; qsort(_o.as.list->items, _o.as.list->len, sizeof(SSVal), ss_cmp_vals); _o; }})")),
+                        "pop" | "Pop" => return Ok(format!("({{ SSVal _o = {obj_c}; _o.as.list->len ? _o.as.list->items[--_o.as.list->len] : ss_null(); }})")),
+                        "clear" | "Clear" => return Ok(format!("({{ SSVal _o = {obj_c}; if (_o.tag == SS_LIST) _o.as.list->len = 0; ss_null(); }})")),
                         _ => {}
                     }
                 }
@@ -1447,17 +1716,49 @@ impl CCodegen {
     }
 }
 
-fn is_int_expr_with(expr: &Expr, ints: &HashSet<String>) -> bool {
+fn is_int_expr_with(expr: &Expr, ints: &HashSet<String>, int_lists: &HashSet<String>) -> bool {
     match expr {
         Expr::Int(_, _) | Expr::TypeDefault(ValueType::Int, _) => true,
         Expr::Ident(n, _) => ints.contains(n),
-        Expr::Unary { op: UnaryOp::Neg, expr, .. } => is_int_expr_with(expr, ints),
+        Expr::Unary { op: UnaryOp::Neg, expr, .. } => is_int_expr_with(expr, ints, int_lists),
         Expr::Binary { left, op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod, right, .. } => {
-            is_int_expr_with(left, ints) && is_int_expr_with(right, ints)
+            is_int_expr_with(left, ints, int_lists) && is_int_expr_with(right, ints, int_lists)
         }
         Expr::Cast { target: ValueType::Int, .. } => true,
         Expr::BracketCall { callee, args, .. }
             if matches!(callee.as_ref(), Expr::Ident(n, _) if n == "len") && args.len() == 1 => true,
+        Expr::BracketCall { callee, args, .. }
+            if args.len() == 1
+                && matches!(callee.as_ref(), Expr::Ident(ln, _) if int_lists.contains(ln))
+                && matches!(&args[0], CallArg::Positional(idx_e) if is_int_expr_with(idx_e, ints, int_lists)) => true,
+        Expr::BracketCall { callee, args, .. }
+            if args.is_empty()
+                && matches!(callee.as_ref(), Expr::Member { object, field, .. } if matches!(object.as_ref(), Expr::Ident(ln, _) if int_lists.contains(ln)) && matches!(field.as_str(), "len" | "Len" | "length" | "Count")) => true,
+        Expr::Ternary { then_expr, else_expr, .. } => {
+            is_int_expr_with(then_expr, ints, int_lists) && is_int_expr_with(else_expr, ints, int_lists)
+        }
+        _ => false,
+    }
+}
+
+fn is_float_expr_with(expr: &Expr, floats: &HashSet<String>, ints: &HashSet<String>, int_lists: &HashSet<String>) -> bool {
+    match expr {
+        Expr::Float(_, _) | Expr::TypeDefault(ValueType::Float, _) => true,
+        Expr::Ident(n, _) => floats.contains(n),
+        Expr::Unary { op: UnaryOp::Neg, expr, .. } => is_float_expr_with(expr, floats, ints, int_lists),
+        Expr::Binary { left, op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod, right, .. } => {
+            let lf = is_float_expr_with(left, floats, ints, int_lists);
+            let rf = is_float_expr_with(right, floats, ints, int_lists);
+            let li = is_int_expr_with(left, ints, int_lists);
+            let ri = is_int_expr_with(right, ints, int_lists);
+            (lf && (rf || ri)) || (li && rf)
+        }
+        Expr::Cast { target: ValueType::Float, .. } => true,
+        Expr::Ternary { then_expr, else_expr, .. } => {
+            (is_float_expr_with(then_expr, floats, ints, int_lists) || is_int_expr_with(then_expr, ints, int_lists))
+                && (is_float_expr_with(else_expr, floats, ints, int_lists) || is_int_expr_with(else_expr, ints, int_lists))
+                && (is_float_expr_with(then_expr, floats, ints, int_lists) || is_float_expr_with(else_expr, floats, ints, int_lists))
+        }
         _ => false,
     }
 }
@@ -1486,64 +1787,278 @@ fn collect_decl_counts(stmts: &[Stmt], decl_counts: &mut HashMap<String, usize>,
     }
 }
 
-fn check_int_assignments(stmts: &[Stmt], ints: &HashSet<String>, banned: &mut HashSet<String>, changed: &mut bool) {
+fn collect_all_decl_counts(stmts: &[Stmt], decl_counts: &mut HashMap<String, usize>) {
+    for s in stmts {
+        match s {
+            Stmt::VarDecl { name, .. } => *decl_counts.entry(name.clone()).or_insert(0) += 1,
+            Stmt::If { branches, else_branch, .. } => {
+                for (_, b) in branches { collect_all_decl_counts(b, decl_counts); }
+                if let Some(eb) = else_branch { collect_all_decl_counts(eb, decl_counts); }
+            }
+            Stmt::While { body, .. } | Stmt::Loop { body, .. } => collect_all_decl_counts(body, decl_counts),
+            Stmt::AttemptHandle { try_body, handle_body, .. } => {
+                collect_all_decl_counts(try_body, decl_counts);
+                collect_all_decl_counts(handle_body, decl_counts);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn check_int_assignments(stmts: &[Stmt], ints: &HashSet<String>, int_lists: &HashSet<String>, banned: &mut HashSet<String>, changed: &mut bool) {
     for s in stmts {
         match s {
             Stmt::VarDecl { name, forced_type, init, .. } => {
                 if banned.contains(name) { continue; }
                 let ok_ty = forced_type.is_none() || forced_type.as_ref() == Some(&ValueType::Int);
-                let ok_init = match init { Some(e) => is_int_expr_with(e, ints), None => forced_type.as_ref() == Some(&ValueType::Int) };
+                let ok_init = match init { Some(e) => is_int_expr_with(e, ints, int_lists), None => forced_type.as_ref() == Some(&ValueType::Int) };
                 if !(ok_ty && ok_init) && ints.contains(name) {
                     banned.insert(name.clone());
                     *changed = true;
                 }
             }
             Stmt::Assign { target: AssignTarget::Var(name), value, .. } => {
-                if !is_int_expr_with(value, ints) {
+                if !is_int_expr_with(value, ints, int_lists) {
                     if banned.insert(name.clone()) { *changed = true; }
                 }
             }
             Stmt::If { branches, else_branch, .. } => {
-                for (_, b) in branches { check_int_assignments(b, ints, banned, changed); }
-                if let Some(eb) = else_branch { check_int_assignments(eb, ints, banned, changed); }
+                for (_, b) in branches { check_int_assignments(b, ints, int_lists, banned, changed); }
+                if let Some(eb) = else_branch { check_int_assignments(eb, ints, int_lists, banned, changed); }
             }
-            Stmt::While { body, .. } | Stmt::Loop { body, .. } => check_int_assignments(body, ints, banned, changed),
+            Stmt::While { body, .. } | Stmt::Loop { body, .. } => check_int_assignments(body, ints, int_lists, banned, changed),
             Stmt::AttemptHandle { try_body, handle_body, .. } => {
-                check_int_assignments(try_body, ints, banned, changed);
-                check_int_assignments(handle_body, ints, banned, changed);
+                check_int_assignments(try_body, ints, int_lists, banned, changed);
+                check_int_assignments(handle_body, ints, int_lists, banned, changed);
             }
             _ => {}
         }
     }
 }
 
-fn add_candidate_ints(stmts: &[Stmt], ints: &mut HashSet<String>, banned: &HashSet<String>, changed: &mut bool) {
+fn add_candidate_ints(stmts: &[Stmt], ints: &mut HashSet<String>, int_lists: &HashSet<String>, banned: &HashSet<String>, changed: &mut bool) {
     for s in stmts {
         match s {
             Stmt::VarDecl { name, forced_type, init, .. } => {
                 if banned.contains(name) || ints.contains(name) { continue; }
                 let ok_ty = forced_type.is_none() || forced_type.as_ref() == Some(&ValueType::Int);
-                let ok_init = match init { Some(e) => is_int_expr_with(e, ints), None => forced_type.as_ref() == Some(&ValueType::Int) };
+                let ok_init = match init { Some(e) => is_int_expr_with(e, ints, int_lists), None => forced_type.as_ref() == Some(&ValueType::Int) };
                 if ok_ty && ok_init {
                     ints.insert(name.clone());
                     *changed = true;
                 }
             }
             Stmt::If { branches, else_branch, .. } => {
-                for (_, b) in branches { add_candidate_ints(b, ints, banned, changed); }
-                if let Some(eb) = else_branch { add_candidate_ints(eb, ints, banned, changed); }
+                for (_, b) in branches { add_candidate_ints(b, ints, int_lists, banned, changed); }
+                if let Some(eb) = else_branch { add_candidate_ints(eb, ints, int_lists, banned, changed); }
             }
-            Stmt::While { body, .. } | Stmt::Loop { body, .. } => add_candidate_ints(body, ints, banned, changed),
+            Stmt::While { body, .. } | Stmt::Loop { body, .. } => add_candidate_ints(body, ints, int_lists, banned, changed),
             Stmt::AttemptHandle { try_body, handle_body, .. } => {
-                add_candidate_ints(try_body, ints, banned, changed);
-                add_candidate_ints(handle_body, ints, banned, changed);
+                add_candidate_ints(try_body, ints, int_lists, banned, changed);
+                add_candidate_ints(handle_body, ints, int_lists, banned, changed);
             }
             _ => {}
         }
     }
 }
 
-fn infer_unboxed_ints(body: &[Stmt], params: &[ParamSpec], globals: &HashSet<String>) -> HashSet<String> {
+fn scan_int_list_expr(
+    expr: &Expr,
+    ints: &HashSet<String>,
+    int_lists: &HashSet<String>,
+    banned_lists: &mut HashSet<String>,
+    changed: &mut bool,
+    as_stmt: bool,
+) {
+    match expr {
+        Expr::Ident(n, _) => {
+            if int_lists.contains(n) && banned_lists.insert(n.clone()) {
+                *changed = true;
+            }
+        }
+        Expr::BracketCall { callee, args, .. } => {
+            if let Expr::Member { object, field, .. } = callee.as_ref()
+                && let Expr::Ident(ln, _) = object.as_ref()
+                && int_lists.contains(ln)
+            {
+                match field.as_str() {
+                    "add" | "append" | "Push" | "Append" if as_stmt && args.len() == 1 => {
+                        let a0 = match &args[0] { CallArg::Positional(e) | CallArg::Named { value: e, .. } => e };
+                        if !is_int_expr_with(a0, ints, int_lists) {
+                            if banned_lists.insert(ln.clone()) { *changed = true; }
+                        }
+                        scan_int_list_expr(a0, ints, int_lists, banned_lists, changed, false);
+                        return;
+                    }
+                    "len" | "Len" | "length" | "Count" if args.is_empty() => return,
+                    "clear" | "Clear" if as_stmt && args.is_empty() => return,
+                    _ => {
+                        if banned_lists.insert(ln.clone()) { *changed = true; }
+                        return;
+                    }
+                }
+            }
+            if let Expr::Ident(fn_name, _) = callee.as_ref() && fn_name == "len" && args.len() == 1 {
+                let a0 = match &args[0] { CallArg::Positional(e) | CallArg::Named { value: e, .. } => e };
+                if let Expr::Ident(ln, _) = a0 && int_lists.contains(ln) { return; }
+                scan_int_list_expr(a0, ints, int_lists, banned_lists, changed, false);
+                return;
+            }
+            if args.len() == 1
+                && let Expr::Ident(ln, _) = callee.as_ref()
+                && int_lists.contains(ln)
+                && let CallArg::Positional(idx_e) = &args[0]
+            {
+                if !is_int_expr_with(idx_e, ints, int_lists) {
+                    if banned_lists.insert(ln.clone()) { *changed = true; }
+                }
+                scan_int_list_expr(idx_e, ints, int_lists, banned_lists, changed, false);
+                return;
+            }
+            scan_int_list_expr(callee, ints, int_lists, banned_lists, changed, false);
+            for a in args {
+                let ae = match a { CallArg::Positional(e) | CallArg::Named { value: e, .. } => e };
+                scan_int_list_expr(ae, ints, int_lists, banned_lists, changed, false);
+            }
+        }
+        Expr::Member { object, .. } => scan_int_list_expr(object, ints, int_lists, banned_lists, changed, false),
+        Expr::ListLit(items, _) => {
+            for it in items { scan_int_list_expr(it, ints, int_lists, banned_lists, changed, false); }
+        }
+        Expr::DicLit(entries, _) => {
+            for (k, v) in entries {
+                scan_int_list_expr(k, ints, int_lists, banned_lists, changed, false);
+                scan_int_list_expr(v, ints, int_lists, banned_lists, changed, false);
+            }
+        }
+        Expr::FString(parts, _) => {
+            for p in parts {
+                if let FStrPart::Interp(e) = p { scan_int_list_expr(e, ints, int_lists, banned_lists, changed, false); }
+            }
+        }
+        Expr::Unary { expr: inner, .. } | Expr::Cast { expr: inner, .. } | Expr::Spread { expr: inner, .. } => {
+            scan_int_list_expr(inner, ints, int_lists, banned_lists, changed, false);
+        }
+        Expr::Binary { left, right, .. } => {
+            scan_int_list_expr(left, ints, int_lists, banned_lists, changed, false);
+            scan_int_list_expr(right, ints, int_lists, banned_lists, changed, false);
+        }
+        Expr::Ternary { cond, then_expr, else_expr, .. } => {
+            scan_int_list_expr(cond, ints, int_lists, banned_lists, changed, false);
+            scan_int_list_expr(then_expr, ints, int_lists, banned_lists, changed, false);
+            scan_int_list_expr(else_expr, ints, int_lists, banned_lists, changed, false);
+        }
+        Expr::Random { min, max, seed, .. } => {
+            scan_int_list_expr(min, ints, int_lists, banned_lists, changed, false);
+            scan_int_list_expr(max, ints, int_lists, banned_lists, changed, false);
+            if let Some(se) = seed { scan_int_list_expr(se, ints, int_lists, banned_lists, changed, false); }
+        }
+        Expr::TimerRead { id, .. } | Expr::TimerCmd { id, .. } => {
+            scan_int_list_expr(id, ints, int_lists, banned_lists, changed, false);
+        }
+        _ => {}
+    }
+}
+
+fn check_int_list_stmts(
+    stmts: &[Stmt],
+    ints: &HashSet<String>,
+    int_lists: &HashSet<String>,
+    banned_lists: &mut HashSet<String>,
+    changed: &mut bool,
+) {
+    for s in stmts {
+        match s {
+            Stmt::VarDecl { name, init, .. } => {
+                if let Some(e) = init {
+                    if int_lists.contains(name) && matches!(e, Expr::ListLit(items, _) if items.iter().all(|x| is_int_expr_with(x, ints, int_lists))) {
+                        if let Expr::ListLit(items, _) = e {
+                            for it in items { scan_int_list_expr(it, ints, int_lists, banned_lists, changed, false); }
+                        }
+                    } else {
+                        scan_int_list_expr(e, ints, int_lists, banned_lists, changed, false);
+                    }
+                }
+            }
+            Stmt::Assign { target, value, .. } => match target {
+                AssignTarget::Var(name) => {
+                    if int_lists.contains(name) && banned_lists.insert(name.clone()) { *changed = true; }
+                    scan_int_list_expr(value, ints, int_lists, banned_lists, changed, false);
+                }
+                AssignTarget::Index { object, index } => {
+                    if let Expr::Ident(ln, _) = object && int_lists.contains(ln) {
+                        if !is_int_expr_with(index, ints, int_lists) || !is_int_expr_with(value, ints, int_lists) {
+                            if banned_lists.insert(ln.clone()) { *changed = true; }
+                        }
+                    } else {
+                        scan_int_list_expr(object, ints, int_lists, banned_lists, changed, false);
+                    }
+                    scan_int_list_expr(index, ints, int_lists, banned_lists, changed, false);
+                    scan_int_list_expr(value, ints, int_lists, banned_lists, changed, false);
+                }
+                AssignTarget::Field { object, .. } => {
+                    scan_int_list_expr(object, ints, int_lists, banned_lists, changed, false);
+                    scan_int_list_expr(value, ints, int_lists, banned_lists, changed, false);
+                }
+            },
+            Stmt::ExprStmt { expr, .. } => {
+                scan_int_list_expr(expr, ints, int_lists, banned_lists, changed, true);
+            }
+            Stmt::If { branches, else_branch, .. } => {
+                for (oc, b) in branches {
+                    if let Some(c) = oc { scan_int_list_expr(c, ints, int_lists, banned_lists, changed, false); }
+                    check_int_list_stmts(b, ints, int_lists, banned_lists, changed);
+                }
+                if let Some(eb) = else_branch { check_int_list_stmts(eb, ints, int_lists, banned_lists, changed); }
+            }
+            Stmt::While { cond, body, .. } => {
+                scan_int_list_expr(cond, ints, int_lists, banned_lists, changed, false);
+                check_int_list_stmts(body, ints, int_lists, banned_lists, changed);
+            }
+            Stmt::Loop { count, body, .. } => {
+                scan_int_list_expr(count, ints, int_lists, banned_lists, changed, false);
+                check_int_list_stmts(body, ints, int_lists, banned_lists, changed);
+            }
+            Stmt::Return { value: Some(v), .. } => {
+                scan_int_list_expr(v, ints, int_lists, banned_lists, changed, false);
+            }
+            Stmt::AttemptHandle { try_body, handle_body, .. } => {
+                check_int_list_stmts(try_body, ints, int_lists, banned_lists, changed);
+                check_int_list_stmts(handle_body, ints, int_lists, banned_lists, changed);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_list_candidates(stmts: &[Stmt], decl_counts: &HashMap<String, usize>, banned: &HashSet<String>, out: &mut HashSet<String>) {
+    for s in stmts {
+        match s {
+            Stmt::VarDecl { name, forced_type, label, init: Some(Expr::ListLit(items, _)), .. } => {
+                if label.is_none()
+                    && !banned.contains(name)
+                    && decl_counts.get(name).copied().unwrap_or(0) == 1
+                    && (forced_type.is_none() || forced_type.as_ref() == Some(&ValueType::List))
+                    && items.iter().all(|x| matches!(x, Expr::Int(_, _)))
+                {
+                    out.insert(name.clone());
+                }
+            }
+            Stmt::If { branches, else_branch, .. } => {
+                for (_, b) in branches { collect_list_candidates(b, decl_counts, banned, out); }
+                if let Some(eb) = else_branch { collect_list_candidates(eb, decl_counts, banned, out); }
+            }
+            Stmt::While { body, .. } | Stmt::Loop { body, .. } => collect_list_candidates(body, decl_counts, banned, out),
+            Stmt::AttemptHandle { try_body, handle_body, .. } => {
+                collect_list_candidates(try_body, decl_counts, banned, out);
+                collect_list_candidates(handle_body, decl_counts, banned, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn infer_unboxed_ints_and_lists(body: &[Stmt], params: &[ParamSpec], globals: &HashSet<String>) -> (HashSet<String>, HashSet<String>) {
     let mut decl_counts = HashMap::new();
     let mut banned: HashSet<String> = globals.clone();
     for p in params {
@@ -1551,21 +2066,182 @@ fn infer_unboxed_ints(body: &[Stmt], params: &[ParamSpec], globals: &HashSet<Str
         banned.insert(pn.clone());
     }
     collect_decl_counts(body, &mut decl_counts, &mut banned);
-    for (name, count) in decl_counts {
-        if count != 1 { banned.insert(name); }
+    // Allow sibling-block redeclarations (e.g. `var ni` in separate `if` branches)
+    // as long as no variable shadows itself in the same or enclosing scope!
+    let mut dup_in_scope = HashSet::new();
+    let mut scope_stack: Vec<HashSet<String>> = vec![HashSet::new()];
+    fn mark_shadowing(stmts: &[Stmt], stack: &mut Vec<HashSet<String>>, dups: &mut HashSet<String>) {
+        for s in stmts {
+            match s {
+                Stmt::VarDecl { name, .. } => {
+                    if stack.iter().any(|sc| sc.contains(name)) {
+                        dups.insert(name.clone());
+                    }
+                    stack.last_mut().unwrap().insert(name.clone());
+                }
+                Stmt::If { branches, else_branch, .. } => {
+                    for (_, b) in branches {
+                        stack.push(HashSet::new());
+                        mark_shadowing(b, stack, dups);
+                        stack.pop();
+                    }
+                    if let Some(eb) = else_branch {
+                        stack.push(HashSet::new());
+                        mark_shadowing(eb, stack, dups);
+                        stack.pop();
+                    }
+                }
+                Stmt::While { body, .. } | Stmt::Loop { body, .. } => {
+                    stack.push(HashSet::new());
+                    mark_shadowing(body, stack, dups);
+                    stack.pop();
+                }
+                Stmt::AttemptHandle { try_body, handle_body, .. } => {
+                    stack.push(HashSet::new());
+                    mark_shadowing(try_body, stack, dups);
+                    stack.pop();
+                    stack.push(HashSet::new());
+                    mark_shadowing(handle_body, stack, dups);
+                    stack.pop();
+                }
+                _ => {}
+            }
+        }
     }
+    mark_shadowing(body, &mut scope_stack, &mut dup_in_scope);
+    for name in dup_in_scope { banned.insert(name); }
+
+    let mut all_decl_counts = HashMap::new();
+    collect_all_decl_counts(body, &mut all_decl_counts);
+    let mut list_banned: HashSet<String> = globals.clone();
+    for p in params {
+        let pn = match p { ParamSpec::Positional(s) => s, ParamSpec::NamedAlias { local_name, .. } => local_name };
+        list_banned.insert(pn.clone());
+    }
+    let mut int_lists = HashSet::new();
+    collect_list_candidates(body, &all_decl_counts, &list_banned, &mut int_lists);
 
     let mut ints = HashSet::new();
-    for _ in 0..8 {
+    for _ in 0..12 {
         let mut changed = false;
-        add_candidate_ints(body, &mut ints, &banned, &mut changed);
-        check_int_assignments(body, &ints, &mut banned, &mut changed);
+        add_candidate_ints(body, &mut ints, &int_lists, &banned, &mut changed);
+        check_int_assignments(body, &ints, &int_lists, &mut banned, &mut changed);
         for b in &banned {
             if ints.remove(b) { changed = true; }
         }
+        check_int_list_stmts(body, &ints, &int_lists, &mut list_banned, &mut changed);
+        for lb in &list_banned {
+            if int_lists.remove(lb) { changed = true; }
+        }
         if !changed { break; }
     }
-    ints
+    (ints, int_lists)
+}
+
+fn collect_float_decl_counts(stmts: &[Stmt], decl_counts: &mut HashMap<String, usize>, banned: &mut HashSet<String>) {
+    for s in stmts {
+        match s {
+            Stmt::VarDecl { name, forced_type, label, .. } => {
+                *decl_counts.entry(name.clone()).or_insert(0) += 1;
+                if label.is_some() || matches!(forced_type, Some(t) if t != &ValueType::Float) {
+                    banned.insert(name.clone());
+                }
+            }
+            Stmt::If { branches, else_branch, .. } => {
+                for (_, b) in branches { collect_float_decl_counts(b, decl_counts, banned); }
+                if let Some(eb) = else_branch { collect_float_decl_counts(eb, decl_counts, banned); }
+            }
+            Stmt::While { body, .. } | Stmt::Loop { body, .. } => collect_float_decl_counts(body, decl_counts, banned),
+            Stmt::AttemptHandle { try_body, err_var, handle_body, .. } => {
+                banned.insert(err_var.clone());
+                collect_float_decl_counts(try_body, decl_counts, banned);
+                collect_float_decl_counts(handle_body, decl_counts, banned);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn check_float_assignments(stmts: &[Stmt], floats: &HashSet<String>, banned: &mut HashSet<String>, empty_i: &HashSet<String>, changed: &mut bool) {
+    for s in stmts {
+        match s {
+            Stmt::VarDecl { name, forced_type, init, .. } => {
+                if banned.contains(name) { continue; }
+                let ok_ty = forced_type.is_none() || forced_type.as_ref() == Some(&ValueType::Float);
+                let ok_init = match init { Some(e) => is_float_expr_with(e, floats, empty_i, empty_i), None => forced_type.as_ref() == Some(&ValueType::Float) };
+                if !(ok_ty && ok_init) && floats.contains(name) {
+                    banned.insert(name.clone());
+                    *changed = true;
+                }
+            }
+            Stmt::Assign { target: AssignTarget::Var(name), value, .. } => {
+                if !is_float_expr_with(value, floats, empty_i, empty_i) {
+                    if banned.insert(name.clone()) { *changed = true; }
+                }
+            }
+            Stmt::If { branches, else_branch, .. } => {
+                for (_, b) in branches { check_float_assignments(b, floats, banned, empty_i, changed); }
+                if let Some(eb) = else_branch { check_float_assignments(eb, floats, banned, empty_i, changed); }
+            }
+            Stmt::While { body, .. } | Stmt::Loop { body, .. } => check_float_assignments(body, floats, banned, empty_i, changed),
+            Stmt::AttemptHandle { try_body, handle_body, .. } => {
+                check_float_assignments(try_body, floats, banned, empty_i, changed);
+                check_float_assignments(handle_body, floats, banned, empty_i, changed);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn add_candidate_floats(stmts: &[Stmt], floats: &mut HashSet<String>, banned: &HashSet<String>, empty_i: &HashSet<String>, changed: &mut bool) {
+    for s in stmts {
+        match s {
+            Stmt::VarDecl { name, forced_type, init, .. } => {
+                if banned.contains(name) || floats.contains(name) { continue; }
+                let ok_ty = forced_type.is_none() || forced_type.as_ref() == Some(&ValueType::Float);
+                let ok_init = match init { Some(e) => is_float_expr_with(e, floats, empty_i, empty_i), None => forced_type.as_ref() == Some(&ValueType::Float) };
+                if ok_ty && ok_init {
+                    floats.insert(name.clone());
+                    *changed = true;
+                }
+            }
+            Stmt::If { branches, else_branch, .. } => {
+                for (_, b) in branches { add_candidate_floats(b, floats, banned, empty_i, changed); }
+                if let Some(eb) = else_branch { add_candidate_floats(eb, floats, banned, empty_i, changed); }
+            }
+            Stmt::While { body, .. } | Stmt::Loop { body, .. } => add_candidate_floats(body, floats, banned, empty_i, changed),
+            Stmt::AttemptHandle { try_body, handle_body, .. } => {
+                add_candidate_floats(try_body, floats, banned, empty_i, changed);
+                add_candidate_floats(handle_body, floats, banned, empty_i, changed);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn infer_unboxed_floats(body: &[Stmt], params: &[ParamSpec], banned_in: &HashSet<String>) -> HashSet<String> {
+    let mut decl_counts = HashMap::new();
+    let mut banned = banned_in.clone();
+    for p in params {
+        let pn = match p { ParamSpec::Positional(s) => s, ParamSpec::NamedAlias { local_name, .. } => local_name };
+        banned.insert(pn.clone());
+    }
+    collect_float_decl_counts(body, &mut decl_counts, &mut banned);
+    for (name, count) in decl_counts {
+        if count != 1 { banned.insert(name); }
+    }
+    let empty_i = HashSet::new();
+    let mut floats = HashSet::new();
+    for _ in 0..8 {
+        let mut changed = false;
+        add_candidate_floats(body, &mut floats, &banned, &empty_i, &mut changed);
+        check_float_assignments(body, &floats, &mut banned, &empty_i, &mut changed);
+        for b in &banned {
+            if floats.remove(b) { changed = true; }
+        }
+        if !changed { break; }
+    }
+    floats
 }
 
 fn expr_mentions_ident(expr: &Expr, target: &str) -> bool {

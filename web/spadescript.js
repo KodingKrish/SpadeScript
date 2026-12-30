@@ -7,7 +7,7 @@ class SpadeScriptWasm {
     this.onWrite = (line) => console.log(line);
     this.onError = (err) => console.error(err);
     this._activeVmBox = null;
-    this._vmCleanups = new Map();
+    this._vmBoxes = new Map();
   }
 
   static async load(wasmUrl = "./spadescript.wasm", opts = {}) {
@@ -55,10 +55,14 @@ class SpadeScriptWasm {
           const el = document.querySelector(sel);
           if (!el) return -1;
           const box = bridge._activeVmBox;
-          if (!box) return -1;
+          if (!box) return -2;
+          const key = sel + "\0" + evName;
+          const prev = box.listeners.get(key);
+          if (prev) prev.abort();
           const ac = new AbortController();
-          box.cleanups.push(() => ac.abort());
+          box.listeners.set(key, ac);
           el.addEventListener(evName, (ev) => {
+            if (evName === "submit" && ev.preventDefault) ev.preventDefault();
             if (!box.ptr) return;
             const passVal = (evName === "input" || evName === "change") && ev.target && ev.target.value !== undefined
               ? String(ev.target.value)
@@ -134,7 +138,7 @@ class SpadeScriptWasm {
   }
 
   mountApp(src) {
-    const box = { ptr: 0, cleanups: [] };
+    const box = { ptr: 0, listeners: new Map() };
     this._activeVmBox = box;
     let vmPtr = 0;
     try {
@@ -143,28 +147,66 @@ class SpadeScriptWasm {
       this._activeVmBox = null;
     }
     if (!vmPtr) {
-      for (const fn of box.cleanups) fn();
+      for (const ac of box.listeners.values()) ac.abort();
+      box.listeners.clear();
       return 0;
     }
     box.ptr = vmPtr;
-    this._vmCleanups.set(vmPtr, box.cleanups);
+    this._vmBoxes.set(vmPtr, box);
     return vmPtr;
   }
 
   callVm(vmPtr, fnName, arg = "") {
     if (!vmPtr) return false;
-    return this._withBytes(fnName, (fp, fl) =>
-      this._withBytes(arg, (ap, al) => this.exp.ss_wasm_vm_call(vmPtr, fp, fl, ap, al) === 0)
-    );
+    const prevBox = this._activeVmBox;
+    let box = this._vmBoxes.get(vmPtr);
+    if (!box) {
+      box = { ptr: vmPtr, listeners: new Map() };
+      this._vmBoxes.set(vmPtr, box);
+    }
+    this._activeVmBox = box;
+    try {
+      return this._withBytes(fnName, (fp, fl) =>
+        this._withBytes(arg, (ap, al) => this.exp.ss_wasm_vm_call(vmPtr, fp, fl, ap, al) === 0)
+      );
+    } finally {
+      this._activeVmBox = prevBox;
+    }
   }
 
   freeVm(vmPtr) {
     if (!vmPtr) return;
-    const cleanups = this._vmCleanups.get(vmPtr) || [];
-    for (const fn of cleanups) fn();
-    this._vmCleanups.delete(vmPtr);
+    const box = this._vmBoxes.get(vmPtr);
+    if (box) {
+      for (const ac of box.listeners.values()) ac.abort();
+      box.listeners.clear();
+      this._vmBoxes.delete(vmPtr);
+    }
     this.exp.ss_wasm_vm_free(vmPtr);
   }
 }
 
 window.SpadeScriptWasm = SpadeScriptWasm;
+
+// Mode 2 auto-boot: runs <script type="text/spadescript" data-autoboot="1"> automatically
+document.addEventListener("DOMContentLoaded", async () => {
+  const tags = Array.from(document.querySelectorAll('script[type="text/spadescript"][data-autoboot]'));
+  if (!tags.length) return;
+  const wasmUrl = tags[0].dataset.wasm || "/__spade/spadescript.wasm";
+  try {
+    const spade = await SpadeScriptWasm.load(wasmUrl, {
+      onWrite: (line) => console.log("[spadescript]", line),
+      onError: (err) => console.error("[spadescript]", err),
+    });
+    window.__spadeVms = [];
+    for (const tag of tags) {
+      if (tag.dataset.mode === "app") {
+        window.__spadeVms.push(spade.mountApp(tag.textContent));
+      } else {
+        spade.run(tag.textContent);
+      }
+    }
+  } catch (e) {
+    console.error("Failed to boot SpadeScript WASM:", e);
+  }
+});

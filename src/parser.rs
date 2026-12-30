@@ -317,7 +317,7 @@ impl Parser {
                 self.parse_label_assign(Visibility::Default, span)
             }
             TokenKind::Ident(s) if s == "NodeFig" => self.parse_nodefig_decl(Visibility::Default, span),
-            TokenKind::Ident(s) if s == "bracket" && self.peek_at(1).is_some_and(|t| matches!(&t.kind, TokenKind::Ident(m) if m == "make")) => {
+            TokenKind::Ident(s) if s == "bracket" && self.peek_at(1).is_some_and(|t| matches!(&t.kind, TokenKind::Ident(_))) => {
                 self.parse_bracket_make(span)
             }
             TokenKind::Ident(s) if s == "declare" && self.peek_at(1).is_some_and(|t| t.kind == TokenKind::LBracket) => {
@@ -455,7 +455,13 @@ impl Parser {
                     }
                 }
             }
-            items.push(self.parse_expr()?);
+            if self.peek().kind == TokenKind::DotDotDot {
+                let sp = self.advance().span;
+                let inner = self.parse_expr()?;
+                items.push(Expr::Spread { expr: Box::new(inner), span: sp });
+            } else {
+                items.push(self.parse_expr()?);
+            }
             if self.peek().kind == TokenKind::Comma { self.advance(); }
             else { self.skip_semis(); break; }
         }
@@ -732,32 +738,47 @@ impl Parser {
 
     fn parse_bracket_make(&mut self, span: Span) -> Result<Stmt, SpadeError> {
         self.advance(); // bracket
-        let (mk, mk_span) = self.expect_ident()?;
-        if mk != "make" { return Err(SpadeError::parse("Expected 'bracket make <name>[]'", mk_span)); }
-        let (name, _) = self.expect_ident()?;
-        if self.peek().kind == TokenKind::LBracket {
-            self.advance();
-            while !self.is_eof() && self.peek().kind != TokenKind::RBracket { self.advance(); }
-            self.expect(TokenKind::RBracket)?;
-        }
-        self.expect(TokenKind::LBrace)?;
-        self.skip_semis();
-        let (inner_name, _) = self.expect_ident()?;
-        let mut params = Vec::new();
-        if self.peek().kind == TokenKind::LBracket {
-            self.advance();
-            while !self.is_eof() && self.peek().kind != TokenKind::RBracket {
-                let (p, _) = self.expect_ident()?;
-                params.push(p);
-                if self.peek().kind == TokenKind::Comma { self.advance(); } else { break; }
+        if matches!(&self.peek().kind, TokenKind::Ident(m) if m == "make") {
+            self.advance(); // make
+            let (name, _) = self.expect_ident()?;
+            if self.peek().kind == TokenKind::LBracket {
+                self.advance();
+                while !self.is_eof() && self.peek().kind != TokenKind::RBracket { self.advance(); }
+                self.expect(TokenKind::RBracket)?;
             }
-            self.expect(TokenKind::RBracket)?;
+            self.expect(TokenKind::LBrace)?;
+            self.skip_semis();
+            let (inner_name, _) = self.expect_ident()?;
+            let mut params = Vec::new();
+            if self.peek().kind == TokenKind::LBracket {
+                self.advance();
+                while !self.is_eof() && self.peek().kind != TokenKind::RBracket {
+                    let (p, _) = self.expect_ident()?;
+                    params.push(p);
+                    if self.peek().kind == TokenKind::Comma { self.advance(); } else { break; }
+                }
+                self.expect(TokenKind::RBracket)?;
+            }
+            let body = self.parse_block()?;
+            self.skip_semis();
+            self.expect(TokenKind::RBrace)?;
+            let final_name = if inner_name.is_empty() { name } else { inner_name };
+            Ok(Stmt::BracketDef { name: final_name, params, body, span })
+        } else {
+            let (name, _) = self.expect_ident()?;
+            let mut params = Vec::new();
+            if self.peek().kind == TokenKind::LBracket {
+                self.advance();
+                while !self.is_eof() && self.peek().kind != TokenKind::RBracket {
+                    let (p, _) = self.expect_ident()?;
+                    params.push(p);
+                    if self.peek().kind == TokenKind::Comma { self.advance(); } else { break; }
+                }
+                self.expect(TokenKind::RBracket)?;
+            }
+            let body = self.parse_block()?;
+            Ok(Stmt::BracketDef { name, params, body, span })
         }
-        let body = self.parse_block()?;
-        self.skip_semis();
-        self.expect(TokenKind::RBrace)?;
-        let final_name = if inner_name.is_empty() { name } else { inner_name };
-        Ok(Stmt::BracketDef { name: final_name, params, body, span })
     }
 
     fn parse_declare_rename(&mut self, span: Span) -> Result<Stmt, SpadeError> {
@@ -1342,6 +1363,54 @@ impl Parser {
 
     fn parse_angle_expr(&mut self, span: Span) -> Result<Expr, SpadeError> {
         self.expect(TokenKind::LAngle)?;
+        // Forgiving <if [cond] | then_expr (| else_expr)?> / <if cond | return[bool]>
+        if self.peek().kind == TokenKind::If {
+            self.advance();
+            let cond = if self.peek().kind == TokenKind::LBracket {
+                self.advance();
+                let c = self.parse_expr()?;
+                self.expect(TokenKind::RBracket)?;
+                c
+            } else {
+                self.parse_expr_no_gt()?
+            };
+            if self.peek().kind == TokenKind::Pipe {
+                self.advance();
+                // Support `<if ... | return[bool]>` (forgiving bool return sugar)
+                let then_expr = if self.peek().kind == TokenKind::Return
+                    || matches!(&self.peek().kind, TokenKind::Ident(s) if s == "return")
+                {
+                    let rspan = self.advance().span;
+                    if self.peek().kind == TokenKind::LBracket {
+                        self.advance();
+                        let inner = self.parse_expr_no_gt()?;
+                        self.expect(TokenKind::RBracket)?;
+                        if matches!(&inner, Expr::Ident(s, _) if s == "bool") {
+                            Expr::Ident("__magic_ret_bool".into(), rspan)
+                        } else {
+                            inner
+                        }
+                    } else {
+                        Expr::Ident("bool".into(), rspan)
+                    }
+                } else {
+                    self.parse_expr_no_gt()?
+                };
+                let mut args = vec![CallArg::Positional(cond), CallArg::Positional(then_expr)];
+                if self.peek().kind == TokenKind::Pipe {
+                    self.advance();
+                    args.push(CallArg::Positional(self.parse_expr_no_gt()?));
+                }
+                self.expect(TokenKind::RAngle)?;
+                return Ok(Expr::BracketCall {
+                    callee: Box::new(Expr::Ident("__magic_if".into(), span)),
+                    args,
+                    span,
+                });
+            }
+            self.expect(TokenKind::RAngle)?;
+            return Ok(Expr::Cast { expr: Box::new(cond), target: ValueType::Bool, span });
+        }
         let (head, head_span) = self.expect_ident()?;
         match head.as_str() {
             "random" => {
@@ -1424,7 +1493,27 @@ impl Parser {
                 self.expect(TokenKind::RAngle)?;
                 Ok(Expr::Ident(head, head_span))
             }
-            other => Err(SpadeError::parse(format!("Unknown angle-bracket construct '<{other} ...>'"), head_span)),
+            other => {
+                // Extensible generic magic operator:
+                //   <name arg1, arg2 | arg3, arg4>
+                // Rewrites to `__magic_<name>[...]` (handled in src/desugar.rs)
+                // or falls back to calling user `define name[...]` / commands.rs!
+                let mut args: Vec<CallArg> = Vec::new();
+                while self.peek().kind != TokenKind::RAngle && !self.is_eof() {
+                    if self.peek().kind == TokenKind::Pipe || self.peek().kind == TokenKind::Comma {
+                        self.advance();
+                        continue;
+                    }
+                    let arg_e = self.parse_expr_no_gt()?;
+                    args.push(CallArg::Positional(arg_e));
+                }
+                self.expect(TokenKind::RAngle)?;
+                Ok(Expr::BracketCall {
+                    callee: Box::new(Expr::Ident(format!("__magic_{other}"), head_span)),
+                    args,
+                    span,
+                })
+            }
         }
     }
 
